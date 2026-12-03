@@ -1,5 +1,6 @@
 #pragma once
 #include "Shared.h"
+#include "Look.h"
 #include <functional>
 
 class TimelineComponent : public juce::Component, private juce::Timer
@@ -13,6 +14,15 @@ public:
     ~TimelineComponent() override { stopTimer(); }
 
     std::function<void()> onSelectionChanged;
+    std::function<void()> onNoSeekOutput;   // atlama için MIDI çıkışı seçili değil
+
+    // host konumunu değiştir (MMC Locate); host durmuşsa çizgi hemen yeni yere gider
+    void seekTo (double t)
+    {
+        t = juce::jmax (0.0, t);
+        pendingT = t; pendingValid = true; pendingSnap = ownTrack->playTime.load();
+        if (! HostSeek::get().locate (t) && onNoSeekOutput) onNoSeekOutput();
+    }
 
     void setShowAll (bool b) { showAll = b; repaint(); }
 
@@ -81,20 +91,26 @@ public:
     //==============================================================
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff1b1b1f));
+        g.fillAll (Pal::bg);
         auto tracks = visibleTracks();
         const int lh = laneHeight ((int) tracks.size());
 
         for (size_t i = 0; i < tracks.size(); ++i)
-            drawLane (g, tracks[i], juce::Rectangle<int> (0, rulerH + (int) i * lh, getWidth(), lh));
+            drawLane (g, tracks[i], juce::Rectangle<int> (0, rulerH + (int) i * lh, getWidth(), lh), (int) i);
 
         drawRuler (g);
 
-        const float px = (float) timeToX (ownTrack->playTime.load());
-        if (px >= headerW)
+        const double t = pendingValid ? pendingT : ownTrack->playTime.load();
+        const float px = (float) timeToX (t);
+        if (px >= (float) headerW)
         {
-            g.setColour (juce::Colour (0xffff4d4d));
-            g.drawVerticalLine ((int) px, 0.f, (float) getHeight());
+            g.setColour (Pal::head.withAlpha (0.18f));
+            g.fillRect (px - 3.f, (float) rulerH, 6.f, (float) (getHeight() - rulerH));
+            g.setColour (Pal::head);
+            g.fillRect (px - 0.75f, 0.f, 1.5f, (float) getHeight());
+            juce::Path tri;
+            tri.addTriangle (px - 6.f, 0.f, px + 6.f, 0.f, px, 10.f);
+            g.fillPath (tri);
         }
     }
 
@@ -102,8 +118,14 @@ public:
     {
         grabKeyboardFocus();
         const auto h = hitTest (e.getPosition());
-        dragMode = 0; panning = false;
+        dragMode = 0; panning = false; scrubbing = false; emptyClick = false;
 
+        if (e.y < rulerH && e.x >= headerW && ! e.mods.isPopupMenu())
+        {
+            scrubbing = true; lastScrubMs = juce::Time::getMillisecondCounter();
+            seekTo (xToTime (e.x));
+            return;
+        }
         if (e.mods.isPopupMenu())
         {
             if (h.id >= 0) select (h.track, h.id);
@@ -122,12 +144,19 @@ public:
         else
         {
             select (nullptr, -1);
-            panning = true; panX0 = e.x; panView0 = viewStart;
+            panning = true; emptyClick = e.x >= headerW && e.y >= rulerH; panX0 = e.x; panView0 = viewStart;
         }
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (scrubbing)
+        {
+            const auto now = juce::Time::getMillisecondCounter();
+            if (now - lastScrubMs >= 40) { lastScrubMs = now; seekTo (xToTime (e.x)); }
+            else { pendingT = juce::jmax (0.0, xToTime (e.x)); pendingValid = true; }
+            return;
+        }
         if (panning)
         {
             viewStart = juce::jmax (0.0, panView0 - (e.x - panX0) / pps);
@@ -146,12 +175,19 @@ public:
         });
     }
 
-    void mouseUp (const juce::MouseEvent&) override { dragMode = 0; panning = false; dragTrack = nullptr; }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (scrubbing) seekTo (xToTime (e.x));
+        else if (panning && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
+        dragMode = 0; panning = false; scrubbing = false; emptyClick = false; dragTrack = nullptr;
+    }
 
     void mouseMove (const juce::MouseEvent& e) override
     {
         const auto h = hitTest (e.getPosition());
-        setMouseCursor (h.part >= 2 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+        const bool ruler = e.y < rulerH && e.x >= headerW;
+        setMouseCursor (h.part >= 2 ? juce::MouseCursor::LeftRightResizeCursor
+                                    : ruler ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
     }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
@@ -182,7 +218,9 @@ private:
     std::shared_ptr<TrackState> ownTrack, dragTrack;
     std::weak_ptr<TrackState> selTrack;
     int selId = -1, dragId = -1, dragMode = 0;   // 1 gövde, 2 sol, 3 sağ
-    bool showAll = false, panning = false;
+    bool showAll = false, panning = false, scrubbing = false, emptyClick = false, pendingValid = false;
+    double pendingT = 0.0, pendingSnap = 0.0;
+    juce::uint32 lastScrubMs = 0;
     double viewStart = 0.0, pps = 80.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     int panX0 = 0;
 
@@ -274,6 +312,7 @@ private:
 
     void timerCallback() override
     {
+        if (pendingValid && ! scrubbing && ownTrack->playTime.load() != pendingSnap) pendingValid = false;   // host hareket etti
         if (ownTrack->playing.load() && ! panning && dragMode == 0)
         {
             const double ph = ownTrack->playTime.load(), vis = (getWidth() - headerW) / pps;
@@ -283,51 +322,87 @@ private:
     }
 
     //==============================================================
+    double rulerStep() const
+    {
+        static const double steps[] = { 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600 };
+        for (double s : steps) if (s * pps >= 70.0) return s;
+        return 600.0;
+    }
+
     void drawRuler (juce::Graphics& g)
     {
-        g.setColour (juce::Colour (0xff2a2a31));
-        g.fillRect (headerW, 0, getWidth() - headerW, rulerH);
+        g.setColour (Pal::panel);
+        g.fillRect (0, 0, getWidth(), rulerH);
+        g.setColour (Pal::stroke);
+        g.drawHorizontalLine (rulerH - 1, 0.f, (float) getWidth());
+        g.setColour (Pal::dim);
+        g.setFont (juce::FontOptions (11.f, juce::Font::bold));
+        g.drawText (TR ("ZAMAN"), 12, 0, headerW - 16, rulerH, juce::Justification::centredLeft, false);
 
-        static const double steps[] = { 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600 };
-        double step = steps[12];
-        for (double s : steps) if (s * pps >= 70.0) { step = s; break; }
+        juce::Graphics::ScopedSaveState ss (g);
+        g.reduceClipRegion (headerW, 0, getWidth() - headerW, rulerH);
 
+        const double step = rulerStep();
         g.setFont (11.f);
-        for (double t = std::ceil (viewStart / step) * step; timeToX (t) < getWidth(); t += step)
+        for (double t = std::floor (viewStart / step) * step; timeToX (t) < getWidth(); t += step)
         {
             const int x = (int) timeToX (t);
-            g.setColour (juce::Colour (0xff6a6a75));
-            g.drawVerticalLine (x, (float) rulerH - 8.f, (float) rulerH);
-            g.setColour (juce::Colour (0xffb0b0ba));
+            g.setColour (Pal::dim.withAlpha (0.8f));
+            g.drawVerticalLine (x, (float) rulerH - 10.f, (float) rulerH - 1.f);
+            for (int k = 1; k < 4; ++k)
+            {
+                g.setColour (Pal::dim.withAlpha (0.4f));
+                g.drawVerticalLine ((int) timeToX (t + step * k / 4.0), (float) rulerH - 5.f, (float) rulerH - 1.f);
+            }
+            g.setColour (Pal::dim.brighter (0.4f));
             g.drawText (juce::String::formatted ("%d:%04.1f", (int) (t / 60.0), std::fmod (t, 60.0)),
-                        x + 3, 2, 60, 16, juce::Justification::left, false);
+                        x + 4, 2, 60, 14, juce::Justification::left, false);
         }
     }
 
-    void drawLane (juce::Graphics& g, const std::shared_ptr<TrackState>& tr, juce::Rectangle<int> r)
+    void drawLane (juce::Graphics& g, const std::shared_ptr<TrackState>& tr, juce::Rectangle<int> r, int index)
     {
         auto head = r.removeFromLeft (headerW);
-        g.setColour (juce::Colour (0xff25252b));
+        g.setColour (Pal::panel);
         g.fillRect (head);
-        g.setColour (juce::Colours::white);
-        g.setFont (13.f);
-        g.drawText (tr->name + (tr == ownTrack ? TR (" (bu)") : juce::String()), head.reduced (8, 6).removeFromTop (18),
-                    juce::Justification::left, true);
+        g.setColour (Pal::stroke);
+        g.drawVerticalLine (head.getRight() - 1, (float) head.getY(), (float) head.getBottom());
 
-        g.setColour (juce::Colour (0xff202026));
+        const bool own = tr == ownTrack;
+        g.setColour (own ? Pal::wave : Pal::dim);
+        g.fillEllipse ((float) head.getX() + 12.f, (float) head.getY() + 13.f, 8.f, 8.f);
+        g.setColour (Pal::text);
+        g.setFont (juce::FontOptions (13.f, juce::Font::bold));
+        g.drawText (tr->name, head.getX() + 26, head.getY() + 8, head.getWidth() - 32, 18, juce::Justification::left, true);
+        if (own)
+        {
+            g.setColour (Pal::accent.withAlpha (0.25f));
+            g.fillRoundedRectangle ((float) head.getX() + 12.f, (float) head.getY() + 32.f, 28.f, 16.f, 8.f);
+            g.setColour (Pal::accent.brighter (0.5f));
+            g.setFont (juce::FontOptions (10.f, juce::Font::bold));
+            g.drawText (TR ("BU"), head.getX() + 12, head.getY() + 32, 28, 16, juce::Justification::centred, false);
+        }
+
+        g.setColour (index % 2 ? juce::Colour (0xff131318) : juce::Colour (0xff15151a));
         g.fillRect (r);
-        g.setColour (juce::Colour (0xff0e0e10));
+        g.setColour (Pal::stroke);
         g.drawHorizontalLine (r.getBottom() - 1, 0.f, (float) getWidth());
 
         juce::Graphics::ScopedSaveState ss (g);
         g.reduceClipRegion (r);
 
+        // grid
+        const double step = rulerStep();
+        g.setColour (juce::Colours::white.withAlpha (0.04f));
+        for (double t = std::floor (viewStart / step) * step; timeToX (t) < getWidth(); t += step)
+            g.drawVerticalLine ((int) timeToX (t), (float) r.getY(), (float) r.getBottom());
+
         // waveform
         const float mid = (float) r.getCentreY(), half = (float) r.getHeight() * 0.5f - 8.f;
-        g.setColour (juce::Colour (0xff3a3a44));
+        g.setColour (juce::Colours::white.withAlpha (0.07f));
         g.drawHorizontalLine ((int) mid, (float) r.getX(), (float) r.getRight());
         bool any = false;
-        g.setColour (juce::Colour (0xff62b0ee));
+        const auto wc = own ? Pal::wave : Pal::dim;
         for (int x = r.getX(); x < r.getRight(); ++x)
         {
             const int b0 = (int) std::floor (xToTime (x) / TrackState::kBucketSec);
@@ -337,12 +412,15 @@ private:
                 pk = juce::jmax (pk, tr->peaks[(size_t) b].load (std::memory_order_relaxed));
             if (pk < 0.f) continue;
             any = true;
-            const float a = juce::jmin (1.f, std::sqrt (pk)) * half;
+            const float a = juce::jmax (0.5f, juce::jmin (1.f, std::sqrt (pk)) * half);
+            g.setColour (wc.withAlpha (0.28f));
+            g.drawVerticalLine (x, mid - a - 1.f, mid + a + 1.f);
+            g.setColour (wc.withAlpha (0.9f));
             g.drawVerticalLine (x, mid - a, mid + a);
         }
         if (! any)
         {
-            g.setColour (juce::Colour (0xff80808c));
+            g.setColour (Pal::dim);
             g.setFont (12.f);
             g.drawText (TR ("Waveform, track oynatılırken çizilir — oynat."), r, juce::Justification::centred);
         }
@@ -357,31 +435,39 @@ private:
             const auto col = juce::Colour (fxInfo (e.type).colour);
             const auto b = bubbleRect (e, r.getY(), r.getHeight(), rowOf[i], rows);
             const bool sel = e.id == selId && tr == selTrack.lock();
+            const bool ready = e.type != ReverseReverb || tr->isReady (e.id);
 
             if (e.type == ReverseReverb)   // swell bölgesi (efektten önce)
             {
                 const float gx = (float) timeToX (e.start - e.length);
-                g.setGradientFill (juce::ColourGradient (col.withAlpha (0.f), gx, 0.f, col.withAlpha (0.3f), b.getX(), 0.f, false));
-                g.fillRect (gx, b.getY(), b.getX() - gx, b.getHeight());
+                g.setGradientFill (juce::ColourGradient (col.withAlpha (0.f), gx, 0.f,
+                                                         col.withAlpha (ready ? 0.32f : 0.09f), b.getX(), 0.f, false));
+                g.fillRoundedRectangle (gx, b.getY(), b.getX() - gx + 6.f, b.getHeight(), 6.f);
             }
 
-            g.setColour (col.withAlpha (0.28f));
-            g.fillRoundedRectangle (b, 8.f);
-            g.setColour (col);
-            g.fillRoundedRectangle (b.withHeight (juce::jmin (18.f, b.getHeight())), 8.f);
-            g.setColour (sel ? juce::Colours::white : col);
-            g.drawRoundedRectangle (b.reduced (0.5f), 8.f, sel ? 2.5f : 1.5f);
+            if (sel)
+            {
+                g.setColour (col.withAlpha (0.25f));
+                g.fillRoundedRectangle (b.expanded (3.f), 9.f);
+            }
+            g.setColour (col.withAlpha (0.2f));
+            g.fillRoundedRectangle (b, 7.f);
+            const auto hb = b.withHeight (juce::jmin (20.f, b.getHeight()));
+            g.setGradientFill (juce::ColourGradient (col.brighter (0.15f), 0.f, hb.getY(), col.darker (0.25f), 0.f, hb.getBottom(), false));
+            g.fillRoundedRectangle (hb, 7.f);
+            g.setColour (sel ? juce::Colours::white : col.withAlpha (0.9f));
+            g.drawRoundedRectangle (b.reduced (0.5f), 7.f, sel ? 2.f : 1.f);
 
             g.setColour (juce::Colours::white);
-            g.setFont (12.f);
-            g.drawText (TR (fxInfo (e.type).name), b.withHeight (18.f).reduced (7.f, 0.f).toNearestInt(),
-                        juce::Justification::centredLeft, true);
+            g.setFont (juce::FontOptions (12.f, juce::Font::bold));
+            g.drawText (TR (fxInfo (e.type).name) + (ready ? juce::String() : TR (" · önce oynat")),
+                        hb.reduced (8.f, 0.f).toNearestInt(), juce::Justification::centredLeft, true);
 
             if (sel)   // yeniden boyutlandırma tutamaçları
             {
                 g.setColour (juce::Colours::white);
-                g.fillRoundedRectangle (b.getX() + 1.f, b.getCentreY() - 10.f, 4.f, 20.f, 2.f);
-                g.fillRoundedRectangle (b.getRight() - 5.f, b.getCentreY() - 10.f, 4.f, 20.f, 2.f);
+                g.fillRoundedRectangle (b.getX() + 2.f, b.getCentreY() - 9.f, 3.f, 18.f, 1.5f);
+                g.fillRoundedRectangle (b.getRight() - 5.f, b.getCentreY() - 9.f, 3.f, 18.f, 1.5f);
             }
         }
     }

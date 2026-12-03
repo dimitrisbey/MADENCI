@@ -3,39 +3,81 @@
 MadenciEditor::MadenciEditor (MadenciProcessor& p)
     : AudioProcessorEditor (&p), proc (p), timeline (p.state)
 {
+    setLookAndFeel (&look);
     addAndMakeVisible (timeline);
 
     nameBox.setText (proc.state->name, false);
+    nameBox.setIndents (10, 6);
     nameBox.onTextChange = [this] { proc.state->name = nameBox.getText(); };
     addAndMakeVisible (nameBox);
 
-    linkBtn.setButtonText (TR ("Tüm vokalleri düzenle"));
+    linkBtn.setButtonText (TR ("Tüm vokaller"));
     linkBtn.onClick = [this] { timeline.setShowAll (linkBtn.getToggleState()); };
     addAndMakeVisible (linkBtn);
+
+    // host konum atlaması (MMC Locate) için MIDI çıkışı
+    seekBox.addItem (TR ("Atlama: kapalı"), 1);
+    int id = 2;
+    for (auto& d : HostSeek::get().devices()) seekBox.addItem (TR ("Atlama → ") + d, id++);
+    {
+        const auto cur = HostSeek::get().current();
+        seekBox.setSelectedId (1, juce::dontSendNotification);
+        for (int i = 0; i < seekBox.getNumItems(); ++i)
+            if (cur.isNotEmpty() && seekBox.getItemText (i).endsWith (cur)) seekBox.setSelectedItemIndex (i, juce::dontSendNotification);
+    }
+    seekBox.onChange = [this]
+    {
+        const int i = seekBox.getSelectedItemIndex();
+        if (seekBox.getSelectedId() == 1) { HostSeek::get().open ({}); return; }
+        const auto name = seekBox.getItemText (i).fromFirstOccurrenceOf (TR ("Atlama → "), false, false);
+        if (! HostSeek::get().open (name)) { showToast (TR ("Çıkış açılamadı.")); seekBox.setSelectedId (1, juce::dontSendNotification); }
+    };
+    addAndMakeVisible (seekBox);
 
     for (auto* s : { &s1, &s2 })
     {
         s->setSliderStyle (juce::Slider::LinearHorizontal);
-        s->setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 20);
+        s->setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 22);
         addChildComponent (s);
     }
     s1.onValueChange = [this] { applyParam (0, (float) s1.getValue()); };
     s2.onValueChange = [this] { applyParam (1, (float) s2.getValue()); };
 
-    for (auto* l : { &selLabel, &l1, &l2 }) addChildComponent (l);
+    for (auto* l : { &selLabel, &toast, &l1, &l2 }) addChildComponent (l);
+    selLabel.setFont (juce::FontOptions (15.f, juce::Font::bold));
     selLabel.setVisible (true);
+    toast.setJustificationType (juce::Justification::centredRight);
+    toast.setColour (juce::Label::textColourId, juce::Colour (0xffffc857));
+    toast.setFont (12.f);
+    for (auto* l : { &l1, &l2 }) { l->setColour (juce::Label::textColourId, Pal::dim); l->setFont (13.f); }
+
     addChildComponent (delBtn);
+    delBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff3a1f27));
     dupBtn.setButtonText (TR ("Çoğalt"));
     addChildComponent (dupBtn);
     delBtn.onClick = [this] { timeline.deleteSelected(); };
     dupBtn.onClick = [this] { timeline.duplicateSelected(); };
 
     timeline.onSelectionChanged = [this] { refreshPanel(); };
+    timeline.onNoSeekOutput = [this]
+    {
+        showToast (TR ("Atlamak için sağ üstten MIDI çıkışı seç (loopMIDI + Studio One MMC)."));
+    };
     refreshPanel();
 
-    setSize (1000, 560);
+    setSize (1000, 580);
     setResizable (true, true);
-    setResizeLimits (700, 400, 2400, 1400);
+    setResizeLimits (780, 440, 2400, 1400);
+}
+
+MadenciEditor::~MadenciEditor() { setLookAndFeel (nullptr); }
+
+void MadenciEditor::showToast (const juce::String& m)
+{
+    toast.setText (m, juce::dontSendNotification);
+    toast.setVisible (true);
+    juce::Component::SafePointer<MadenciEditor> safe (this);
+    juce::Timer::callAfterDelay (6000, [safe] { if (safe != nullptr) safe->toast.setVisible (false); });
 }
 
 void MadenciEditor::applyParam (int idx, float v)
@@ -53,37 +95,96 @@ void MadenciEditor::refreshPanel()
                                 (juce::Component*) &s2, (juce::Component*) &delBtn, (juce::Component*) &dupBtn })
         c->setVisible (has);
 
-    if (! has) { selLabel.setText (TR ("Efekt seçili değil. Timeline'da sağ tıkla → Efekt ekle."), juce::dontSendNotification); return; }
+    if (! has)
+    {
+        accent = Pal::stroke;
+        selLabel.setText (TR ("Efekt seçili değil — timeline'da sağ tıkla → Efekt ekle."), juce::dontSendNotification);
+        selLabel.setColour (juce::Label::textColourId, Pal::dim);
+        repaint();
+        return;
+    }
 
     const auto& fi = fxInfo (e.type);
-    selLabel.setText (TR (fi.name) + " — " + t->name, juce::dontSendNotification);
+    accent = juce::Colour (fi.colour);
+    selLabel.setColour (juce::Label::textColourId, Pal::text);
+    selLabel.setText (TR (fi.name) + "  ·  " + t->name, juce::dontSendNotification);
     l1.setText (TR (fi.p[0].name), juce::dontSendNotification);
     l2.setText (TR (fi.p[1].name), juce::dontSendNotification);
+    for (auto* s : { &s1, &s2 }) s->setColour (juce::Slider::trackColourId, accent);
     s1.setRange (fi.p[0].mn, fi.p[0].mx, fi.p[0].mx - fi.p[0].mn > 100.f ? 1.0 : 0.01);
     s2.setRange (fi.p[1].mn, fi.p[1].mx, 0.01);
     s1.setValue (e.p[0], juce::dontSendNotification);
     s2.setValue (e.p[1], juce::dontSendNotification);
+    repaint();
 }
 
-void MadenciEditor::paint (juce::Graphics& g) { g.fillAll (juce::Colour (0xff17171a)); }
+void MadenciEditor::paint (juce::Graphics& g)
+{
+    g.fillAll (Pal::bg);
+
+    g.setGradientFill (juce::ColourGradient (Pal::panel.brighter (0.05f), 0.f, 0.f, Pal::panel, 0.f, (float) headerR.getBottom(), false));
+    g.fillRect (headerR);
+    g.setColour (Pal::stroke);
+    g.drawHorizontalLine (headerR.getBottom() - 1, 0.f, (float) getWidth());
+
+    // logo
+    const auto lg = juce::Rectangle<float> (16.f, 12.f, 28.f, 28.f);
+    g.setGradientFill (juce::ColourGradient (Pal::accent.brighter (0.3f), lg.getX(), lg.getY(), Pal::accent.darker (0.3f), lg.getRight(), lg.getBottom(), false));
+    g.fillRoundedRectangle (lg, 8.f);
+    juce::Path m;   // "M" şeklinde madenci dağı
+    m.startNewSubPath (22.f, 37.f); m.lineTo (22.f, 22.f); m.lineTo (30.f, 31.f); m.lineTo (38.f, 22.f); m.lineTo (38.f, 37.f);
+    g.setColour (juce::Colours::white);
+    g.strokePath (m, juce::PathStrokeType (2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setFont (juce::FontOptions (19.f, juce::Font::bold));
+    g.drawText ("MADENCI", 54, 8, 120, 26, juce::Justification::centredLeft, false);
+    g.setColour (Pal::dim);
+    g.setFont (11.f);
+    g.drawText (TR ("vokal efekt timeline'ı"), 54, 28, 130, 14, juce::Justification::centredLeft, false);
+
+    // alt kart
+    const auto c = cardR.toFloat();
+    g.setColour (Pal::card);
+    g.fillRoundedRectangle (c, 12.f);
+    g.setColour (Pal::stroke);
+    g.drawRoundedRectangle (c.reduced (0.5f), 12.f, 1.f);
+    {
+        juce::Graphics::ScopedSaveState ss (g);
+        juce::Path clip; clip.addRoundedRectangle (c, 12.f);
+        g.reduceClipRegion (clip);
+        g.setColour (accent);
+        g.fillRect (c.withWidth (4.f));
+    }
+}
 
 void MadenciEditor::resized()
 {
     auto a = getLocalBounds();
-    auto top = a.removeFromTop (36).reduced (8, 5);
-    nameBox.setBounds (top.removeFromLeft (180));
-    top.removeFromLeft (12);
-    linkBtn.setBounds (top.removeFromLeft (240));
+    headerR = a.removeFromTop (52);
+    auto top = headerR.reduced (10, 10);
+    top.removeFromLeft (180);
+    nameBox.setBounds (top.removeFromLeft (170));
+    top.removeFromLeft (16);
+    linkBtn.setBounds (top.removeFromLeft (140));
+    seekBox.setBounds (top.removeFromRight (230));
 
-    auto bot = a.removeFromBottom (92).reduced (10, 6);
-    selLabel.setBounds (bot.removeFromTop (22));
+    auto bottom = a.removeFromBottom (126);
+    cardR = bottom.reduced (10, 8);
+    auto bot = cardR.reduced (18, 10);
+    bot.removeFromLeft (4);
+
+    auto head = bot.removeFromTop (24);
+    selLabel.setBounds (head.removeFromLeft (head.getWidth() / 2));
+    toast.setBounds (head);
+
     auto btns = bot.removeFromRight (110);
-    delBtn.setBounds (btns.removeFromTop (28));
-    btns.removeFromTop (6);
-    dupBtn.setBounds (btns.removeFromTop (28));
-    auto r1 = bot.removeFromTop (28), r2 = bot.removeFromTop (28);
-    l1.setBounds (r1.removeFromLeft (100)); s1.setBounds (r1.reduced (0, 2));
-    l2.setBounds (r2.removeFromLeft (100)); s2.setBounds (r2.reduced (0, 2));
+    delBtn.setBounds (btns.removeFromTop (30));
+    btns.removeFromTop (8);
+    dupBtn.setBounds (btns.removeFromTop (30));
+    bot.removeFromRight (16);
+    bot.removeFromTop (4);
+    auto r1 = bot.removeFromTop (32), r2 = bot.removeFromTop (32);
+    l1.setBounds (r1.removeFromLeft (100)); s1.setBounds (r1);
+    l2.setBounds (r2.removeFromLeft (100)); s2.setBounds (r2);
 
     timeline.setBounds (a);
 }

@@ -49,7 +49,7 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 2.0; }
+    double getTailLengthSeconds() const override { return 0.0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
@@ -61,20 +61,35 @@ public:
     std::shared_ptr<TrackState> state;
 
 private:
-    static constexpr double kLatencySec = 2.0;   // reverse reverb geleceğe bakmak zorunda; host PDC uygular
+    // Gecikme YOK (latency = 0). Reverse reverb'ün swell'i, bölgenin sesi bir kez çalındığında (veya loop'un ilk turunda)
+    // render edilip slot'ta saklanır; sonraki geçişlerde bölgeden önce, gecikmesiz çalınır.
+    struct SwellSlot
+    {
+        int id = -1;
+        juce::int64 start = 0, len = 0;
+        float room = 0.f;
+        bool valid = false;
+        juce::uint32 stamp = 0;
+        std::vector<float> sw[2];
+    };
+    static constexpr int kSlots = 16;
 
     double sr = 44100.0;
-    int latency = 0, mask = 0;
-    juce::int64 spb = 882, expectedPos = 0, internalPos = 0;
+    int mask = 0;
+    juce::int64 spb = 882, expectedPos = 0, internalPos = 0, contigFrom = 0;
+    juce::uint32 stampCounter = 0;
     bool hasExpected = false;
 
-    std::vector<float> ring[2], wet[2], scratch[2], sbuf[2];
+    std::vector<float> ring[2], scratch[2], sbuf[2];
+    SwellSlot slots[kSlots];
     std::shared_ptr<const std::vector<Effect>> fx;
     juce::Reverb reverb;
     PitchShifter ps[2];
     int stutId = -1, stutPos = 0, stutLen = 1, thickId = -1;
 
     void resetDsp();
+    SwellSlot* findSlot (int id);
+    void releaseSlot (SwellSlot&);
     void renderSwell (const Effect&, juce::int64 start, juce::int64 len);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)

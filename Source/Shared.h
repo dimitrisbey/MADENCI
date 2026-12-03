@@ -1,5 +1,6 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_devices/juce_audio_devices.h>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -51,6 +52,14 @@ struct TrackState
     }
 
     juce::String name;
+    std::atomic<int> readyIds[32] {};   // swell'i hazır olan reverse reverb efekt id'leri
+    void setReady (int id, bool on)
+    {
+        for (auto& r : readyIds) { int v = r.load(); if (v == id) { if (! on) r.store (0); return; } }
+        if (on) for (auto& r : readyIds) { int z = 0; if (r.compare_exchange_strong (z, id)) return; }
+    }
+    bool isReady (int id) const { for (auto& r : readyIds) if (r.load() == id) return true; return false; }
+
     std::atomic<bool> alive { true }, playing { false };
     std::atomic<double> playTime { 0.0 };
     std::unique_ptr<std::atomic<float>[]> peaks;
@@ -108,4 +117,64 @@ private:
     juce::CriticalSection cs;
     std::vector<std::weak_ptr<TrackState>> tracks;
     int counter = 0;
+};
+
+// Host'ta konum değiştirmek için: VST3 bunu desteklemez, bu yüzden MIDI Machine Control (MMC Locate) gönderilir.
+// Studio One: Seçenekler > Harici Cihazlar > Ekle > PreSonus > MMC, "Receive From" = bu çıkışın bağlı olduğu port.
+class HostSeek
+{
+public:
+    static HostSeek& get() { static HostSeek h; return h; }
+
+    static juce::String virtualName() { return "MADENCI (sanal port)"; }
+
+    juce::StringArray devices() const
+    {
+        juce::StringArray a;
+       #if JUCE_MAC || JUCE_LINUX
+        a.add (virtualName());
+       #endif
+        for (auto& d : juce::MidiOutput::getAvailableDevices()) a.add (d.name);
+        return a;
+    }
+
+    bool open (const juce::String& name)
+    {
+        const juce::ScopedLock l (cs);
+        out.reset(); cur = {};
+        if (name.isEmpty()) return true;
+        std::unique_ptr<juce::MidiOutput> o;
+       #if JUCE_MAC || JUCE_LINUX
+        if (name == virtualName()) o = juce::MidiOutput::createNewDevice ("MADENCI");
+       #endif
+        if (o == nullptr)
+            for (auto& d : juce::MidiOutput::getAvailableDevices())
+                if (d.name == name) { o = juce::MidiOutput::openDevice (d.identifier); break; }
+        if (o == nullptr) return false;
+        out = std::move (o); cur = name;
+        return true;
+    }
+
+    juce::String current() const { const juce::ScopedLock l (cs); return cur; }
+    bool isOpen() const { const juce::ScopedLock l (cs); return out != nullptr; }
+
+    bool locate (double sec)
+    {
+        const juce::ScopedLock l (cs);
+        if (out == nullptr) return false;
+        sec = juce::jmax (0.0, sec);
+        const int whole = (int) sec;
+        const double fr = (sec - whole) * 30.0;              // 30 fps non-drop
+        const int frames = (int) fr, sub = (int) ((fr - frames) * 100.0);
+        const juce::uint8 d[] = { 0x7f, 0x7f, 0x06, 0x44, 0x06, 0x01,
+                                  (juce::uint8) (0x60 | ((whole / 3600) % 24)), (juce::uint8) ((whole / 60) % 60),
+                                  (juce::uint8) (whole % 60), (juce::uint8) frames, (juce::uint8) sub };
+        out->sendMessageNow (juce::MidiMessage::createSysExMessage (d, (int) sizeof (d)));
+        return true;
+    }
+
+private:
+    mutable juce::CriticalSection cs;
+    std::unique_ptr<juce::MidiOutput> out;
+    juce::String cur;
 };
