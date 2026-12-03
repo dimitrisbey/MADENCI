@@ -24,7 +24,18 @@ public:
         if (! HostSeek::get().locate (t) && onNoSeekOutput) onNoSeekOutput();
     }
 
-    void setShowAll (bool b) { showAll = b; repaint(); }
+    // Bölgenin kaynağını önbelleğe almak için host'u MMC ile oraya götürüp oynatır, bitince eski konuma döner.
+    void prime (double start, double len)
+    {
+        if (! HostSeek::get().isOpen()) { if (onNoSeekOutput) onNoSeekOutput(); return; }
+        primeBack = ownTrack->playTime.load();
+        primeStart = juce::jmax (0.0, start - 0.1);
+        primeEnd = start + juce::jmin (len, 0.9) + 0.15;
+        primeRan = false; priming = true;
+        primeDeadline = juce::Time::getMillisecondCounter() + (juce::uint32) ((primeEnd - primeStart + 4.0) * 1000.0);
+        seekTo (primeStart);
+        HostSeek::get().command (0x02);
+    }
 
     bool getSelected (std::shared_ptr<TrackState>& t, Effect& out) const
     {
@@ -216,19 +227,23 @@ private:
     static constexpr int headerW = 110, rulerH = 26;
 
     std::shared_ptr<TrackState> ownTrack, dragTrack;
-    std::weak_ptr<TrackState> selTrack;
-    int selId = -1, dragId = -1, dragMode = 0;   // 1 gövde, 2 sol, 3 sağ
-    bool showAll = false, panning = false, scrubbing = false, emptyClick = false, pendingValid = false;
-    double pendingT = 0.0, pendingSnap = 0.0;
-    juce::uint32 lastScrubMs = 0;
-    double viewStart = 0.0, pps = 80.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
+    // seçim ve görünüm track'te durur: editör kapanıp açılınca korunur
+    std::weak_ptr<TrackState>& selTrack = ownTrack->ui.selTrack;
+    int& selId = ownTrack->ui.selId;
+    double& viewStart = ownTrack->ui.viewStart;
+    double& pps = ownTrack->ui.pps;
+    int dragId = -1, dragMode = 0;   // 1 gövde, 2 sol, 3 sağ
+    bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false;
+    bool priming = false, primeRan = false;
+    double pendingT = 0.0, pendingSnap = 0.0, primeBack = 0.0, primeStart = 0.0, primeEnd = 0.0;
+    juce::uint32 lastScrubMs = 0, primeDeadline = 0;
+    double dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     int panX0 = 0;
 
     struct Hit { std::shared_ptr<TrackState> track; int id = -1, part = 0; };
 
     std::vector<std::shared_ptr<TrackState>> visibleTracks()
     {
-        if (! showAll) return { ownTrack };
         auto all = Registry::get().list();
         if (all.empty()) all.push_back (ownTrack);
         return all;
@@ -312,6 +327,17 @@ private:
 
     void timerCallback() override
     {
+        if (priming)
+        {
+            const double pt = ownTrack->playTime.load();
+            if (ownTrack->playing.load() && pt >= primeStart - 0.05 && pt < primeEnd) primeRan = true;
+            if ((primeRan && pt >= primeEnd) || juce::Time::getMillisecondCounter() > primeDeadline)
+            {
+                HostSeek::get().command (0x01);
+                priming = false;
+                seekTo (primeBack);
+            }
+        }
         if (pendingValid && ! scrubbing && ownTrack->playTime.load() != pendingSnap) pendingValid = false;   // host hareket etti
         if (ownTrack->playing.load() && ! panning && dragMode == 0)
         {

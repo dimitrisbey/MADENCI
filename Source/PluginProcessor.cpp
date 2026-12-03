@@ -1,6 +1,66 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+static constexpr int kMagic = 0x3143444d;   // "MDC1"
+static juce::File cacheFile (const juce::String& id) { return cacheDir().getChildFile (id + ".mdc"); }
+
+// Peaks + kaynak ses -> disk. Sadece çalma durunca / kapanırken çağrılır.
+static void saveCache (TrackState& t)
+{
+    const auto f = cacheFile (t.trackId);
+    f.getParentDirectory().createDirectory();
+    t.dirty = false;
+    std::vector<std::pair<int, std::int16_t*>> chunks;
+    for (int i = 0; i < TrackState::kChunks; ++i)
+        if (auto* c = t.chunk (i, false)) chunks.emplace_back (i, c);
+    std::vector<float> pk ((size_t) TrackState::kBuckets);
+    for (size_t i = 0; i < pk.size(); ++i) pk[i] = t.peaks[i].load (std::memory_order_relaxed);
+
+    juce::TemporaryFile tmp (f);
+    {
+        juce::FileOutputStream o (tmp.getFile());
+        if (o.failedToOpen()) { t.dirty = true; return; }
+        o.writeInt (kMagic);
+        o.writeDouble (t.audioSr);
+        o.write (pk.data(), pk.size() * sizeof (float));
+        o.writeInt ((int) chunks.size());
+        for (auto& c : chunks) { o.writeInt (c.first); o.write (c.second, TrackState::kChunk * sizeof (std::int16_t)); }
+    }
+    if (! tmp.overwriteTargetFileWithTemporary()) t.dirty = true;
+}
+
+// Sadece henüz duyulmamış yerleri doldurur (bellekteki taze veri disktekinden önceliklidir).
+static void loadCache (TrackState& t, const juce::String& id)
+{
+    const auto f = cacheFile (id);
+    juce::FileInputStream in (f);
+    if (in.failedToOpen() || in.readInt() != kMagic) return;
+    const double fsr = in.readDouble();
+    std::vector<float> pk ((size_t) TrackState::kBuckets);
+    const int pkBytes = (int) (pk.size() * sizeof (float));
+    if (in.read (pk.data(), pkBytes) != pkBytes) return;
+    for (size_t i = 0; i < pk.size(); ++i)
+        if (t.peaks[i].load() < 0.f) t.peaks[i].store (pk[i]);
+
+    if (t.audioSr == 0.0 || t.audioSr == fsr)   // farklı sample rate'in sesi kullanılmaz, waveform yine de kalır
+    {
+        t.audioSr = fsr;
+        const int count = in.readInt(), bytes = TrackState::kChunk * (int) sizeof (std::int16_t);
+        std::vector<std::int16_t> buf ((size_t) TrackState::kChunk);
+        for (int k = 0; k < count; ++k)
+        {
+            const int ci = in.readInt();
+            if (in.read (buf.data(), bytes) != bytes) break;
+            if (ci >= 0 && ci < TrackState::kChunks && t.chunk (ci, false) == nullptr)
+                std::memcpy (t.chunk (ci, true), buf.data(), (size_t) bytes);
+        }
+    }
+
+    f.setLastModificationTime (juce::Time::getCurrentTime());   // eski önbellekleri temizle (120 gün dokunulmayan)
+    for (auto& o : cacheDir().findChildFiles (juce::File::findFiles, false, "*.mdc"))
+        if (o.getLastModificationTime() < juce::Time::getCurrentTime() - juce::RelativeTime::days (120)) o.deleteFile();
+}
+
 MadenciProcessor::MadenciProcessor()
     : AudioProcessor (BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
@@ -8,9 +68,15 @@ MadenciProcessor::MadenciProcessor()
 {
     Registry::get().add (state);
     fx = state->getEffects();
+    worker.startThread();
 }
 
-MadenciProcessor::~MadenciProcessor() { state->alive = false; }
+MadenciProcessor::~MadenciProcessor()
+{
+    state->alive = false;
+    worker.stopThread (3000);
+    if (state->dirty.load()) saveCache (*state);
+}
 
 bool MadenciProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 {
@@ -20,93 +86,117 @@ bool MadenciProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 
 void MadenciProcessor::prepareToPlay (double sampleRate, int)
 {
-    const bool rateChanged = sampleRate != sr;
-    sr = sampleRate;
-    int size = 1;
-    while (size < (int) (1.0 * sr)) size <<= 1;   // en uzun reverse reverb kaynağı 0.9 sn
-    mask = size - 1;
+    {
+        const juce::ScopedLock l (workLock);
+        sr = sampleRate;
+        spb = juce::jmax<juce::int64> (1, std::llround (sr * TrackState::kBucketSec));
+        state->setAudioRate (sr);
+    }
     for (int c = 0; c < 2; ++c)
     {
-        ring[c].assign ((size_t) size, 0.f);
-        scratch[c].assign ((size_t) (2.0 * sr) + 16, 0.f);
-        sbuf[c].assign ((size_t) (0.6 * sr) + 16, 0.f);
+        sbuf[c].assign ((size_t) (2.0 * sr) + 16, 0.f);   // en uzun dilim: 40 BPM'de 1/4 = 1.5 sn
         ps[c].buf.assign (16384, 0.f);
     }
-    for (auto& s : slots)
-    {
-        if (rateChanged || s.sw[0].empty()) { releaseSlot (s); for (auto& v : s.sw) v.assign ((size_t) (2.0 * sr) + 16, 0.f); }
-    }
-    spb = juce::jmax<juce::int64> (1, std::llround (sr * TrackState::kBucketSec));
-    reverb.setSampleRate (sr);
     setLatencySamples (0);
     resetDsp();
     hasExpected = false;
 }
 
-void MadenciProcessor::resetDsp()   // swell önbelleği korunur (seek/loop'ta kaybolmasın)
+void MadenciProcessor::resetDsp()
 {
-    for (int c = 0; c < 2; ++c)
-    {
-        std::fill (ring[c].begin(), ring[c].end(), 0.f);
-        ps[c].reset();
-    }
+    for (auto& p : ps) p.reset();
     stutId = thickId = -1;
-}
-
-MadenciProcessor::SwellSlot* MadenciProcessor::findSlot (int id)
-{
-    for (auto& s : slots) if (s.id == id) return &s;
-    return nullptr;
-}
-
-void MadenciProcessor::releaseSlot (SwellSlot& s)
-{
-    if (s.id >= 0) state->setReady (s.id, false);
-    s.id = -1; s.valid = false;
 }
 
 static juce::int64 startSamples (const Effect& e, double sr) { return (juce::int64) std::llround (e.start * sr); }
 static juce::int64 lenSamples   (const Effect& e, double sr) { return (juce::int64) std::llround (juce::jmin (e.length, 0.9) * sr); }
 
+void MadenciProcessor::work (juce::Thread& t)
+{
+    while (! t.threadShouldExit())
+    {
+        {
+            const juce::ScopedLock l (workLock);
+            refreshSwells();
+            if (state->dirty.load() && juce::Time::getMillisecondCounter() - lastPlayMs.load() > 2000) saveCache (*state);
+        }
+        t.wait (100);
+    }
+}
+
+// Efektlerle swell'leri karşılaştırır; eskiyen (taşınan / uzunluğu / odası değişen) veya bir bölge geçişinden sonra
+// yenilenmesi gereken swell'leri önbellekteki sesten yeniden üretir. Kaynak hiç duyulmadıysa eski swell (varsa) kalır.
+void MadenciProcessor::refreshSwells()
+{
+    const auto effects = state->getEffects();
+    std::shared_ptr<const SwellSet> cur;
+    { const juce::SpinLock::ScopedLockType l (swLock); cur = swPub; }
+
+    const int tick = refreshTick.load();
+    const bool force = tick != lastTick;
+    lastTick = tick;
+
+    SwellSet next;
+    bool changed = false;
+    for (const auto& e : *effects)
+    {
+        if (e.type != ReverseReverb) continue;
+        const auto s = startSamples (e, sr), T = lenSamples (e, sr);
+        std::shared_ptr<const Swell> sw;
+        for (const auto& w : *cur) if (w->id == e.id) sw = w;
+        const bool stale = sw == nullptr || sw->start != s || sw->len != T || sw->room != e.p[0] || force;
+        if (stale && T > 0 && state->heard (s, T, spb))
+            if (auto n = renderSwell (e, s, T)) { sw = n; changed = true; }
+        if (sw != nullptr) { next.push_back (sw); state->setReady (e.id, true); }
+        else state->setReady (e.id, false);
+    }
+    for (const auto& w : *cur)   // silinen efektler
+    {
+        const bool alive = std::any_of (next.begin(), next.end(), [&] (const auto& n) { return n->id == w->id; });
+        if (! alive) { state->setReady (w->id, false); changed = true; }
+    }
+    if (! changed) return;
+
+    auto pub = std::make_shared<const SwellSet> (std::move (next));
+    {
+        const juce::SpinLock::ScopedLockType l (swLock);
+        swPub = pub;
+    }
+    retired.push_back (cur);
+    if (retired.size() > 4) retired.erase (retired.begin());
+}
+
 // Reverse reverb: bölgenin ilk 'len' örneğini ters çevir -> reverb -> tekrar ters çevir.
-// Sonuç bölge başlangıcından önce biter (swell). Slot'a yazılır, çalma sırasında gecikmesiz okunur.
-void MadenciProcessor::renderSwell (const Effect& e, juce::int64 s, juce::int64 T)
+// Sonuç bölge başlangıcından önce biter (swell). Çalma sırasında gecikmesiz okunur.
+std::shared_ptr<const MadenciProcessor::Swell> MadenciProcessor::renderSwell (const Effect& e, juce::int64 s, juce::int64 T)
 {
     const int total = (int) (T * 2);
-    if (total > (int) scratch[0].size()) return;
+    std::vector<float> src ((size_t) T);
+    if (! state->readAudio (s, T, src.data())) return nullptr;
 
-    SwellSlot* sl = findSlot (e.id);
-    if (sl == nullptr)
-    {
-        for (auto& x : slots) if (x.id < 0) { sl = &x; break; }
-        if (sl == nullptr)
-        {
-            sl = &slots[0];
-            for (auto& x : slots) if (x.stamp < sl->stamp) sl = &x;
-            releaseSlot (*sl);
-        }
-    }
+    auto sw = std::make_shared<Swell>();
+    sw->id = e.id; sw->start = s; sw->len = T; sw->room = e.p[0];
 
+    std::vector<float> l ((size_t) total, 0.f);
+    for (int k = 0; k < T; ++k) l[(size_t) k] = src[(size_t) (T - 1 - k)];
+    auto r = l;
+
+    juce::Reverb reverb;
+    reverb.setSampleRate (sr);
     juce::Reverb::Parameters p;
     p.roomSize = e.p[0]; p.damping = 0.35f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f; p.freezeMode = 0.0f;
-    reverb.reset();
     reverb.setParameters (p);
-
-    for (int c = 0; c < 2; ++c)
-    {
-        for (juce::int64 k = 0; k < T; ++k) scratch[c][(size_t) k] = ring[c][(size_t) ((s + T - 1 - k) & mask)];
-        std::fill (scratch[c].begin() + T, scratch[c].begin() + total, 0.f);
-    }
-    reverb.processStereo (scratch[0].data(), scratch[1].data(), total);
+    reverb.processStereo (l.data(), r.data(), total);
 
     const float fade = (float) (0.03 * sr);   // başta/sonda tıkırtıyı önler
+    for (auto& v : sw->sw) v.resize ((size_t) total);
     for (int m = 0; m < total; ++m)
     {
         const float g = juce::jmin (1.f, (float) m / fade) * juce::jmin (1.f, (float) (total - 1 - m) / (fade * 0.33f));
-        for (int c = 0; c < 2; ++c) sl->sw[c][(size_t) m] = scratch[c][(size_t) (total - 1 - m)] * g;
+        sw->sw[0][(size_t) m] = l[(size_t) (total - 1 - m)] * g;
+        sw->sw[1][(size_t) m] = r[(size_t) (total - 1 - m)] * g;
     }
-    sl->id = e.id; sl->start = s; sl->len = T; sl->room = e.p[0]; sl->valid = true; sl->stamp = ++stampCounter;
-    state->setReady (e.id, true);
+    return sw;
 }
 
 void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -117,6 +207,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     for (int c = 2; c < nch; ++c) buffer.clear (c, 0, n);
 
     state->tryGetEffects (fx);
+    { const juce::SpinLock::ScopedTryLockType l (swLock); if (l.isLocked()) swCur = swPub; }
 
     bool playing = true, havePos = false;
     juce::int64 pos = internalPos;
@@ -125,30 +216,20 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             playing = info->getIsPlaying();
             if (auto t = info->getTimeInSamples()) { pos = *t; havePos = true; }
+            if (auto b = info->getBpm()) { bpmHost = *b; state->hostBpm = *b; }
         }
     if (! havePos) internalPos += n;
 
     state->playing = playing;
     if (! playing) { hasExpected = false; return; }   // durunca dry geçir
 
-    if (! hasExpected || pos != expectedPos) { resetDsp(); contigFrom = pos; }   // seek / loop
+    lastPlayMs = juce::Time::getMillisecondCounter();
+    state->dirty = true;
+
+    if (! hasExpected || pos != expectedPos) resetDsp();   // seek / loop
     expectedPos = pos + n;
     hasExpected = true;
     state->playTime = (double) pos / sr;
-
-    // silinen / değişen efektlerin swell'ini geçersiz kıl
-    for (auto& s : slots)
-    {
-        if (s.id < 0) continue;
-        const Effect* f = nullptr;
-        for (const auto& e : *fx) if (e.id == s.id && e.type == ReverseReverb) { f = &e; break; }
-        if (f == nullptr) { releaseSlot (s); continue; }
-        if (s.valid && (s.start != startSamples (*f, sr) || s.len != lenSamples (*f, sr) || s.room != f->p[0]))
-        {
-            s.valid = false;
-            state->setReady (s.id, false);
-        }
-    }
 
     float* ch0 = buffer.getWritePointer (0);
     float* ch1 = nch > 1 ? buffer.getWritePointer (1) : nullptr;
@@ -167,7 +248,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             pk.store (juce::jmax (v, std::abs (in[0]), std::abs (in[1])), std::memory_order_relaxed);
         }
 
-        for (int c = 0; c < 2; ++c) ring[c][(size_t) (tin & mask)] = in[c];
+        state->putAudio (tin, 0.5f * (in[0] + in[1]));   // swell kaynağı + diske yazılacak önbellek
 
         float out[2] = { in[0], in[1] };
         const double tt = (double) tin / sr;
@@ -175,16 +256,20 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
         for (const auto& e : *fx)
         {
-            if (e.type == ReverseReverb)   // önceden render edilmiş swell'i çal
+            if (e.type == ReverseReverb)   // önceden render edilmiş swell'i çal (kendi start/len'i ile: eski swell güvenle çalınır)
             {
-                const auto s = startSamples (e, sr), T = lenSamples (e, sr);
-                if (T > 0 && tin >= s - T && tin < s + T)
-                    if (auto* sl = findSlot (e.id))
-                        if (sl->valid)
+                for (const auto& w : *swCur)
+                    if (w->id == e.id)
+                    {
+                        if (tin >= 0 && tin >= w->start - w->len && tin < w->start + w->len)
                         {
-                            const auto idx = (size_t) (tin - (s - T));
-                            for (int c = 0; c < 2; ++c) out[c] += sl->sw[c][idx] * e.p[1];
+                            const auto idx = (size_t) (tin - (w->start - w->len));
+                            for (int c = 0; c < 2; ++c) out[c] += w->sw[c][idx] * e.p[1];
                         }
+                        break;
+                    }
+                const auto s = startSamples (e, sr), T = lenSamples (e, sr);
+                if (T > 0 && tin == s + T - 1) ++refreshTick;   // bölgenin kaynağı çalındı -> worker swell'i taze sesle yenilesin
                 continue;
             }
             if (tt < e.start || tt >= e.start + e.length) continue;
@@ -192,10 +277,11 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (e.type == Stutter)
             {
                 sAct = true;
-                if (e.id != stutId)
+                const double bpm = juce::jlimit (40.0, 300.0, e.autoBpm && bpmHost > 0.0 ? bpmHost : (double) e.p[0]);
+                const int want = juce::jlimit (64, (int) sbuf[0].size() - 1, (int) (sr * 60.0 / bpm * stutterBeats (e.div)));
+                if (e.id != stutId || std::abs (want - stutLen) > stutLen / 200 + 1)   // BPM / nota değişince dilim baştan yakalanır
                 {
-                    stutId = e.id; stutPos = 0;
-                    stutLen = juce::jlimit (64, (int) sbuf[0].size() - 1, (int) (e.p[0] * 0.001 * sr));
+                    stutId = e.id; stutPos = 0; stutLen = want;
                 }
                 const bool rec = stutPos < stutLen;
                 const int idx = rec ? stutPos : (stutPos - stutLen) % stutLen;
@@ -220,14 +306,6 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
         ch0[i] = out[0];
         if (ch1 != nullptr) ch1[i] = out[1];
-
-        // bölgenin kaynağı tamamlandı (kesintisiz çalındıysa) -> swell'i bir sonraki geçiş için üret
-        for (const auto& e : *fx)
-            if (e.type == ReverseReverb)
-            {
-                const auto s = startSamples (e, sr), T = lenSamples (e, sr);
-                if (T > 0 && tin == s + T - 1 && s >= contigFrom) renderSwell (e, s, T);
-            }
     }
 }
 
@@ -238,7 +316,17 @@ void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
     juce::XmlElement xml ("MADENCI");
     xml.setAttribute ("name", state->name);
     xml.setAttribute ("midiOut", HostSeek::get().current());
+    {
+        const juce::ScopedLock l (workLock);
+        xml.setAttribute ("trackId", state->trackId);
+    }
+    xml.setAttribute ("view", state->ui.viewStart);
+    xml.setAttribute ("pps", state->ui.pps);
     auto list = state->getEffects();
+    int sel = -1;
+    for (size_t i = 0; i < list->size(); ++i)
+        if ((*list)[i].id == state->ui.selId && state->ui.selTrack.lock() == state) sel = (int) i;
+    xml.setAttribute ("sel", sel);
     for (const auto& e : *list)
     {
         auto* x = xml.createNewChildElement ("FX");
@@ -247,6 +335,8 @@ void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
         x->setAttribute ("length", e.length);
         x->setAttribute ("p0", (double) e.p[0]);
         x->setAttribute ("p1", (double) e.p[1]);
+        x->setAttribute ("div", e.div);
+        x->setAttribute ("autoBpm", e.autoBpm);
     }
     copyXmlToBinary (xml, dest);
 }
@@ -262,15 +352,36 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
         const auto m = xml->getStringAttribute ("midiOut");
         if (m.isNotEmpty()) HostSeek::get().open (m);
     }
+
+    auto id = xml->getStringAttribute ("trackId");
+    if (id.isNotEmpty())
+    {
+        const juce::ScopedLock l (workLock);
+        loadCache (*state, id);   // waveform + kaynak ses geri gelir, swell'ler worker tarafından yeniden üretilir
+        for (auto& t : Registry::get().list())
+            if (t != state && t->trackId == id) { id = {}; state->dirty = true; break; }   // kopyalanmış track: kendi yeni id'siyle kaydedilir
+        if (id.isNotEmpty()) state->trackId = id;
+    }
+
     std::vector<Effect> v;
     for (auto* x : xml->getChildWithTagNameIterator ("FX"))
     {
-        Effect e = makeEffect (juce::jlimit (0, (int) NumFx - 1, x->getIntAttribute ("type")), x->getDoubleAttribute ("start"));
+        const int type = juce::jlimit (0, (int) NumFx - 1, x->getIntAttribute ("type"));
+        const auto& fi = fxInfo (type);
+        Effect e = makeEffect (type, x->getDoubleAttribute ("start"));
         e.length = x->getDoubleAttribute ("length", e.length);
-        e.p[0] = (float) x->getDoubleAttribute ("p0", e.p[0]);
+        e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x->getDoubleAttribute ("p0", e.p[0]));   // eski Stutter (ms) değeri BPM aralığına sıkışır
         e.p[1] = (float) x->getDoubleAttribute ("p1", e.p[1]);
+        e.div = juce::jlimit (0, 2, x->getIntAttribute ("div", e.div));
+        e.autoBpm = x->getBoolAttribute ("autoBpm", true);
         v.push_back (e);
     }
+
+    const int sel = xml->getIntAttribute ("sel", -1);
+    state->ui.viewStart = juce::jmax (0.0, xml->getDoubleAttribute ("view", 0.0));
+    state->ui.pps = juce::jlimit (2.0, 1500.0, xml->getDoubleAttribute ("pps", 80.0));
+    state->ui.selTrack = state;
+    state->ui.selId = sel >= 0 && sel < (int) v.size() ? v[(size_t) sel].id : -1;
     state->setEffects (std::move (v));
 }
 

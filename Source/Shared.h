@@ -2,6 +2,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -16,7 +17,7 @@ inline const FxInfo& fxInfo (int t)
 {
     static const FxInfo info[NumFx] = {
         { "Reverse Reverb", 0xff8e5bd6, { { "Oda", 0.1f, 1.0f, 0.7f },       { "Seviye", 0.0f, 1.5f, 0.8f } }, 0.6, 0.9 },
-        { "Stutter",        0xffe0a030, { { "Dilim (ms)", 30.f, 500.f, 120.f }, { "Karışım", 0.0f, 1.0f, 1.0f } }, 0.6, 30.0 },
+        { "Stutter",        0xffe0a030, { { "BPM", 40.f, 240.f, 120.f },       { "Karışım", 0.0f, 1.0f, 1.0f } }, 1.0, 30.0 },
         { "Kalın Ses",      0xff2fa4a9, { { "Pitch (st)", -12.f, 0.f, -5.f },  { "Seviye", 0.0f, 1.5f, 0.7f } }, 1.0, 600.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
@@ -27,7 +28,17 @@ struct Effect
     int id = 0, type = 0;
     double start = 0.0, length = 0.5;   // saniye, host timeline
     float p[2] = { 0.f, 0.f };
+    int div = 1;            // Stutter: 0 = 1/4, 1 = 1/8, 2 = 1/16
+    bool autoBpm = true;    // Stutter: BPM'i host projesinden al (p[0] sadece elle modda kullanılır)
 };
+
+inline double stutterBeats (int div) { return 4.0 / (4 << juce::jlimit (0, 2, div)); }   // dilim uzunluğu, çeyrek nota cinsinden
+
+// Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir) ve son MIDI çıkışı burada durur.
+inline juce::File cacheDir()
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("MADENCI");
+}
 
 inline int nextEffectId() { static std::atomic<int> c { 1 }; return c++; }
 
@@ -46,10 +57,57 @@ struct TrackState
     static constexpr int kBuckets = 90000;        // 30 dk
     static constexpr double kBucketSec = 0.02;
 
-    TrackState() : peaks (new std::atomic<float>[kBuckets])
+    // Kaynak ses önbelleği: mono int16, 64k'lık parçalar, sadece duyulan yerler için ayrılır (5 dk ≈ 26 MB).
+    static constexpr int kChunk = 1 << 16, kChunks = 4096;
+
+    TrackState() : peaks (new std::atomic<float>[kBuckets]), audio (new std::atomic<std::int16_t*>[kChunks])
     {
         for (int i = 0; i < kBuckets; ++i) peaks[(size_t) i].store (-1.0f);   // -1 = henüz duyulmadı
+        for (int i = 0; i < kChunks; ++i) audio[(size_t) i].store (nullptr);
     }
+    ~TrackState() { clearAudio(); }
+
+    std::int16_t* chunk (juce::int64 ci, bool create)
+    {
+        if (ci < 0 || ci >= kChunks) return nullptr;
+        auto* c = audio[(size_t) ci].load (std::memory_order_acquire);
+        if (c != nullptr || ! create) return c;
+        auto* n = new std::int16_t[kChunk]();   // shortcut: audio thread'de ~1.5 sn'de bir ayırma, host'ta glitch olursa worker'a taşı
+        if (audio[(size_t) ci].compare_exchange_strong (c, n, std::memory_order_acq_rel)) return n;
+        delete[] n;
+        return c;
+    }
+    void putAudio (juce::int64 pos, float x)   // audio thread
+    {
+        if (auto* c = chunk (pos >> 16, true))
+            c[pos & (kChunk - 1)] = (std::int16_t) juce::roundToInt (juce::jlimit (-1.f, 1.f, x) * 32767.f);
+    }
+    bool readAudio (juce::int64 pos, juce::int64 n, float* dst)   // false: bu aralık hiç duyulmamış
+    {
+        for (juce::int64 i = 0; i < n; ++i)
+        {
+            auto* c = chunk ((pos + i) >> 16, false);
+            if (c == nullptr) return false;
+            dst[i] = (float) c[(pos + i) & (kChunk - 1)] * (1.f / 32767.f);
+        }
+        return true;
+    }
+    bool heard (juce::int64 pos, juce::int64 n, juce::int64 spb) const   // aralıktaki tüm waveform bucket'ları duyulmuş mu
+    {
+        for (auto b = pos / spb; b <= (pos + n - 1) / spb; ++b)
+            if (b >= kBuckets || peaks[(size_t) b].load (std::memory_order_relaxed) < 0.f) return false;
+        return true;
+    }
+    void clearAudio() { for (int i = 0; i < kChunks; ++i) delete[] audio[(size_t) i].exchange (nullptr); }
+    void setAudioRate (double r) { if (audioSr != 0.0 && audioSr != r) clearAudio(); audioSr = r; }
+
+    juce::String trackId = juce::Uuid().toString();   // disk önbelleği anahtarı, proje durumunda saklanır
+    double audioSr = 0.0;                             // önbellekteki sesin sample rate'i (workLock altında)
+    std::atomic<bool> dirty { false };
+    std::atomic<double> hostBpm { 0.0 };              // 0 = host vermiyor
+
+    // Editör kapanıp açılınca / proje yeniden açılınca kaybolmasın diye editörün değil track'in durumu (sadece message thread)
+    struct Ui { double viewStart = 0.0, pps = 80.0; int selId = -1; std::weak_ptr<TrackState> selTrack; } ui;
 
     juce::String name;
     std::atomic<int> readyIds[32] {};   // swell'i hazır olan reverse reverb efekt id'leri
@@ -63,6 +121,7 @@ struct TrackState
     std::atomic<bool> alive { true }, playing { false };
     std::atomic<double> playTime { 0.0 };
     std::unique_ptr<std::atomic<float>[]> peaks;
+    std::unique_ptr<std::atomic<std::int16_t*>[]> audio;
 
     std::shared_ptr<const std::vector<Effect>> getEffects()
     {
@@ -142,6 +201,8 @@ public:
     {
         const juce::ScopedLock l (cs);
         out.reset(); cur = {};
+        cacheDir().createDirectory();
+        cacheDir().getChildFile ("port.txt").replaceWithText (name);   // son seçim yeni instance'larda da hatırlansın
         if (name.isEmpty()) return true;
         std::unique_ptr<juce::MidiOutput> o;
        #if JUCE_MAC || JUCE_LINUX
@@ -153,6 +214,13 @@ public:
         if (o == nullptr) return false;
         out = std::move (o); cur = name;
         return true;
+    }
+
+    void restoreLast()
+    {
+        if (isOpen()) return;
+        const auto n = cacheDir().getChildFile ("port.txt").loadFileAsString().trim();
+        if (n.isNotEmpty()) open (n);
     }
 
     juce::String current() const { const juce::ScopedLock l (cs); return cur; }
@@ -169,6 +237,15 @@ public:
         const juce::uint8 d[] = { 0x7f, 0x7f, 0x06, 0x44, 0x06, 0x01,
                                   (juce::uint8) (0x60 | ((whole / 3600) % 24)), (juce::uint8) ((whole / 60) % 60),
                                   (juce::uint8) (whole % 60), (juce::uint8) frames, (juce::uint8) sub };
+        out->sendMessageNow (juce::MidiMessage::createSysExMessage (d, (int) sizeof (d)));
+        return true;
+    }
+
+    bool command (juce::uint8 cmd)   // MMC: 0x01 Stop, 0x02 Play
+    {
+        const juce::ScopedLock l (cs);
+        if (out == nullptr) return false;
+        const juce::uint8 d[] = { 0x7f, 0x7f, 0x06, cmd };
         out->sendMessageNow (juce::MidiMessage::createSysExMessage (d, (int) sizeof (d)));
         return true;
     }

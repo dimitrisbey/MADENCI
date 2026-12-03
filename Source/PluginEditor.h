@@ -2,7 +2,7 @@
 #include "PluginProcessor.h"
 #include "Timeline.h"
 
-class MadenciEditor : public juce::AudioProcessorEditor
+class MadenciEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     explicit MadenciEditor (MadenciProcessor&);
@@ -15,15 +15,17 @@ private:
     MadenciProcessor& proc;
     MadenciLook look;
     juce::TextEditor nameBox;
-    juce::ToggleButton linkBtn;
+    juce::ToggleButton autoBtn;
+    juce::ComboBox divBox;
     juce::ComboBox seekBox;
     TimelineComponent timeline;
-    juce::Label selLabel, toast, l1, l2;
+    juce::Label selLabel, toast, l1, l2, l3;
     juce::Slider s1, s2;
-    juce::TextButton delBtn { "Sil" }, dupBtn { "Duplicate" };
+    juce::TextButton delBtn { "Sil" }, dupBtn { "Duplicate" }, primeBtn;
     juce::Rectangle<int> headerR, cardR;
     juce::Colour accent { Pal::stroke };
 
+    void timerCallback() override;
     void refreshPanel();
     void applyParam (int idx, float v);
     void showToast (const juce::String&);

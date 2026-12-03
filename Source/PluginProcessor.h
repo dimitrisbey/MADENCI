@@ -61,36 +61,40 @@ public:
     std::shared_ptr<TrackState> state;
 
 private:
-    // Gecikme YOK (latency = 0). Reverse reverb'ün swell'i, bölgenin sesi bir kez çalındığında (veya loop'un ilk turunda)
-    // render edilip slot'ta saklanır; sonraki geçişlerde bölgeden önce, gecikmesiz çalınır.
-    struct SwellSlot
-    {
-        int id = -1;
-        juce::int64 start = 0, len = 0;
-        float room = 0.f;
-        bool valid = false;
-        juce::uint32 stamp = 0;
-        std::vector<float> sw[2];
-    };
-    static constexpr int kSlots = 16;
+    // Reverse reverb swell'i arka plan thread'inde, track'in önbelleğindeki (diske de yazılan) kaynak sesten üretilir.
+    // Parametre değişince / proje yeniden açılınca tekrar dinletmek gerekmez: kaynak bir kez duyulduysa swell ~100 ms içinde hazır olur.
+    struct Swell { int id = -1; juce::int64 start = 0, len = 0; float room = 0.f; std::vector<float> sw[2]; };
+    using SwellSet = std::vector<std::shared_ptr<const Swell>>;
 
-    double sr = 44100.0;
-    int mask = 0;
-    juce::int64 spb = 882, expectedPos = 0, internalPos = 0, contigFrom = 0;
-    juce::uint32 stampCounter = 0;
+    struct Worker : juce::Thread
+    {
+        explicit Worker (MadenciProcessor& o) : juce::Thread ("MADENCI worker"), owner (o) {}
+        void run() override { owner.work (*this); }
+        MadenciProcessor& owner;
+    };
+
+    double sr = 44100.0, bpmHost = 0.0;
+    juce::int64 spb = 882, expectedPos = 0, internalPos = 0;
     bool hasExpected = false;
 
-    std::vector<float> ring[2], scratch[2], sbuf[2];
-    SwellSlot slots[kSlots];
+    std::vector<float> sbuf[2];
     std::shared_ptr<const std::vector<Effect>> fx;
-    juce::Reverb reverb;
     PitchShifter ps[2];
     int stutId = -1, stutPos = 0, stutLen = 1, thickId = -1;
 
+    juce::SpinLock swLock;
+    std::shared_ptr<const SwellSet> swPub = std::make_shared<SwellSet>(), swCur = swPub;
+    std::vector<std::shared_ptr<const SwellSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
+    juce::CriticalSection workLock;                         // sr / spb / önbellek: worker ile prepareToPlay / setState arasında
+    std::atomic<int> refreshTick { 0 };
+    std::atomic<juce::uint32> lastPlayMs { 0 };
+    int lastTick = 0;
+    Worker worker { *this };
+
     void resetDsp();
-    SwellSlot* findSlot (int id);
-    void releaseSlot (SwellSlot&);
-    void renderSwell (const Effect&, juce::int64 start, juce::int64 len);
+    void work (juce::Thread&);
+    void refreshSwells();
+    std::shared_ptr<const Swell> renderSwell (const Effect&, juce::int64 start, juce::int64 len);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
 };
