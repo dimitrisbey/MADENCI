@@ -1,0 +1,81 @@
+#pragma once
+#include "Shared.h"
+
+struct PitchShifter
+{
+    std::vector<float> buf;
+    int w = 0;
+    float phase = 0.f;
+
+    void reset() { std::fill (buf.begin(), buf.end(), 0.f); w = 0; phase = 0.f; }
+
+    // iki tap'li, çapraz geçişli delay-line pitch shifter
+    float process (float x, float ratio, float win)
+    {
+        const int m = (int) buf.size() - 1;
+        buf[(size_t) w] = x;
+        phase += (1.f - ratio) / win;
+        phase -= std::floor (phase);
+        float out = 0.f;
+        for (int k = 0; k < 2; ++k)
+        {
+            float ph = phase + 0.5f * (float) k;
+            if (ph >= 1.f) ph -= 1.f;
+            const float rp = (float) w - ph * win;
+            const int i0 = (int) std::floor (rp);
+            const float fr = rp - (float) i0;
+            const float a = buf[(size_t) (i0 & m)], b = buf[(size_t) ((i0 + 1) & m)];
+            out += (a + (b - a) * fr) * (0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * ph));
+        }
+        w = (w + 1) & m;
+        return out;
+    }
+};
+
+class MadenciProcessor : public juce::AudioProcessor
+{
+public:
+    MadenciProcessor();
+    ~MadenciProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return "MADENCI"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 2.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    std::shared_ptr<TrackState> state;
+
+private:
+    static constexpr double kLatencySec = 2.0;   // reverse reverb geleceğe bakmak zorunda; host PDC uygular
+
+    double sr = 44100.0;
+    int latency = 0, mask = 0;
+    juce::int64 spb = 882, expectedPos = 0, internalPos = 0;
+    bool hasExpected = false;
+
+    std::vector<float> ring[2], wet[2], scratch[2], sbuf[2];
+    std::shared_ptr<const std::vector<Effect>> fx;
+    juce::Reverb reverb;
+    PitchShifter ps[2];
+    int stutId = -1, stutPos = 0, stutLen = 1, thickId = -1;
+
+    void resetDsp();
+    void renderSwell (const Effect&, juce::int64 start, juce::int64 len);
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
+};
