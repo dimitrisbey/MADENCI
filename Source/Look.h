@@ -3,17 +3,90 @@
 
 namespace Pal
 {
-    inline const juce::Colour bg     { 0xff0f0f13 };
-    inline const juce::Colour panel  { 0xff17171c };
-    inline const juce::Colour card   { 0xff1d1d24 };
-    inline const juce::Colour field  { 0xff26262f };
-    inline const juce::Colour stroke { 0xff2e2e38 };
-    inline const juce::Colour text   { 0xffeeeef4 };
-    inline const juce::Colour dim    { 0xff8d8d9b };
-    inline const juce::Colour accent { 0xff7c5cff };
-    inline const juce::Colour wave   { 0xff5eb1ff };
-    inline const juce::Colour head   { 0xffff5a5f };
+    inline const juce::Colour bg     { 0xff0b0c10 };
+    inline const juce::Colour panel  { 0xff101116 };
+    inline const juce::Colour lane   { 0xff0e0f14 };
+    inline const juce::Colour card   { 0xff14161d };
+    inline const juce::Colour field  { 0xff1c1e27 };
+    inline const juce::Colour line   { 0xff22242d };
+    inline const juce::Colour text   { 0xffe9eaf0 };
+    inline const juce::Colour dim    { 0xff80838f };
+    inline const juce::Colour faint  { 0xff4b4e5a };
+    inline const juce::Colour accent { 0xff8b7cff };
+    inline const juce::Colour wave   { 0xff6ab0ff };
+    inline const juce::Colour head   { 0xffff5d73 };
+    inline const juce::Colour warn   { 0xffffc857 };
+    inline const juce::Colour ok     { 0xff4ade80 };
 }
+
+inline juce::Font uiFont (float h, bool bold = false) { return juce::Font (juce::FontOptions (h, bold ? juce::Font::bold : juce::Font::plain)); }
+inline juce::Font monoFont (float h) { return juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), h, juce::Font::plain)); }
+
+// 0..1 kareye çizilmiş, doldurulabilir ikonlar
+namespace Icon
+{
+    inline juce::Path stroked (const juce::Path& p, float w)
+    {
+        juce::Path o;
+        juce::PathStrokeType (w, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (o, p);
+        return o;
+    }
+    inline juce::Path play()  { juce::Path p; p.addTriangle (.30f, .16f, .30f, .84f, .86f, .50f); return p; }
+    inline juce::Path stop()  { juce::Path p; p.addRoundedRectangle (.22f, .22f, .56f, .56f, .09f); return p; }
+    inline juce::Path prev()  { juce::Path p; p.addRoundedRectangle (.16f, .18f, .11f, .64f, .04f); p.addTriangle (.84f, .18f, .84f, .82f, .32f, .50f); return p; }
+    inline juce::Path loop()
+    {
+        juce::Path q; q.addRoundedRectangle (.16f, .30f, .68f, .42f, .21f);
+        auto p = stroked (q, .10f);
+        p.addTriangle (.52f, .12f, .52f, .48f, .80f, .30f);
+        return p;
+    }
+    inline juce::Path scan()
+    {
+        juce::Path p;
+        const float h[] = { .30f, .62f, .86f, .50f, .24f };
+        for (int i = 0; i < 5; ++i) p.addRoundedRectangle (.14f + .14f * (float) i, .5f - h[i] * .5f, .09f, h[i], .045f);
+        return p;
+    }
+    inline juce::Path copy()
+    {
+        juce::Path a, b; a.addRoundedRectangle (.34f, .14f, .46f, .50f, .08f); b.addRoundedRectangle (.18f, .34f, .46f, .50f, .08f);
+        auto p = stroked (a, .08f); p.addPath (stroked (b, .08f));
+        return p;
+    }
+    inline juce::Path trash()
+    {
+        juce::Path p; p.addRoundedRectangle (.18f, .24f, .64f, .07f, .03f); p.addRoundedRectangle (.40f, .14f, .20f, .08f, .03f);
+        juce::Path body; body.startNewSubPath (.26f, .36f); body.lineTo (.31f, .84f); body.lineTo (.69f, .84f); body.lineTo (.74f, .36f);
+        p.addPath (stroked (body, .09f));
+        return p;
+    }
+    inline juce::Path clock()
+    {
+        juce::Path c, h; c.addEllipse (.16f, .16f, .68f, .68f);
+        h.startNewSubPath (.50f, .30f); h.lineTo (.50f, .52f); h.lineTo (.64f, .60f);
+        auto p = stroked (c, .08f); p.addPath (stroked (h, .08f));
+        return p;
+    }
+}
+
+struct IconButton : juce::Button
+{
+    juce::Path icon;
+    IconButton() : juce::Button ({}) {}
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.f);
+        const bool on = getToggleState();
+        if (on || over || down)
+        {
+            g.setColour (on ? Pal::accent.withAlpha (0.22f) : Pal::text.withAlpha (down ? 0.13f : 0.07f));
+            g.fillRoundedRectangle (r, 9.f);
+        }
+        g.setColour (! isEnabled() ? Pal::faint : on ? Pal::accent.brighter (0.45f) : Pal::text.withAlpha (over ? 1.f : 0.8f));
+        g.fillPath (icon, icon.getTransformToScaleToFit (r.reduced (r.getWidth() * 0.22f), true));
+    }
+};
 
 struct MadenciLook : juce::LookAndFeel_V4
 {
@@ -24,17 +97,18 @@ struct MadenciLook : juce::LookAndFeel_V4
         setColour (Label::textColourId, Pal::text);
         setColour (Slider::textBoxTextColourId, Pal::text);
         setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
-        setColour (Slider::textBoxBackgroundColourId, Pal::field);
+        setColour (Slider::textBoxBackgroundColourId, Colours::transparentBlack);
         setColour (Slider::trackColourId, Pal::accent);
         setColour (TextButton::buttonColourId, Pal::field);
         setColour (TextButton::textColourOffId, Pal::text);
+        setColour (TextButton::textColourOnId, Pal::text);
         setColour (ComboBox::backgroundColourId, Pal::field);
-        setColour (ComboBox::outlineColourId, Pal::stroke);
+        setColour (ComboBox::outlineColourId, Pal::line);
         setColour (ComboBox::textColourId, Pal::text);
         setColour (ComboBox::arrowColourId, Pal::dim);
         setColour (TextEditor::backgroundColourId, Pal::field);
         setColour (TextEditor::textColourId, Pal::text);
-        setColour (TextEditor::outlineColourId, Pal::stroke);
+        setColour (TextEditor::outlineColourId, Pal::line);
         setColour (TextEditor::focusedOutlineColourId, Pal::accent);
         setColour (TextEditor::highlightColourId, Pal::accent.withAlpha (0.4f));
         setColour (CaretComponent::caretColourId, Pal::text);
@@ -43,79 +117,104 @@ struct MadenciLook : juce::LookAndFeel_V4
         setColour (PopupMenu::headerTextColourId, Pal::dim);
         setColour (PopupMenu::highlightedBackgroundColourId, Pal::accent.withAlpha (0.35f));
         setColour (PopupMenu::highlightedTextColourId, Colours::white);
+        setColour (TooltipWindow::backgroundColourId, Pal::card);
+        setColour (TooltipWindow::textColourId, Pal::text);
+        setColour (TooltipWindow::outlineColourId, Pal::line);
     }
+
+    juce::Font getTextButtonFont (juce::TextButton&, int) override { return uiFont (13.f, true); }
+    juce::Font getComboBoxFont (juce::ComboBox&) override { return uiFont (13.f); }
+    juce::Font getPopupMenuFont() override { return uiFont (13.f); }
 
     void drawLinearSlider (juce::Graphics& g, int x, int y, int w, int h, float pos, float, float,
                            juce::Slider::SliderStyle, juce::Slider& s) override
     {
-        const float cy = (float) y + (float) h * 0.5f, th = 4.f, r = 7.f;
+        const float cy = (float) y + (float) h * 0.5f, th = 3.f, r = 6.f;
         juce::Rectangle<float> track ((float) x + r, cy - th * 0.5f, (float) w - 2.f * r, th);
-        const auto col = s.findColour (juce::Slider::trackColourId);
+        const auto col = s.isEnabled() ? s.findColour (juce::Slider::trackColourId) : Pal::faint;
         pos = juce::jlimit (track.getX(), track.getRight(), pos);
 
-        g.setColour (Pal::field.brighter (0.15f));
+        g.setColour (Pal::line.brighter (0.25f));
         g.fillRoundedRectangle (track, th * 0.5f);
         g.setColour (col);
         g.fillRoundedRectangle (track.withRight (pos), th * 0.5f);
         if (s.isMouseOverOrDragging())
         {
-            g.setColour (col.withAlpha (0.25f));
+            g.setColour (col.withAlpha (0.2f));
             g.fillEllipse (pos - r - 4.f, cy - r - 4.f, 2.f * (r + 4.f), 2.f * (r + 4.f));
         }
         g.setColour (juce::Colours::white);
-        g.fillEllipse (pos - r + 1.f, cy - r + 1.f, 2.f * r - 2.f, 2.f * r - 2.f);
-        g.setColour (col);
-        g.drawEllipse (pos - r + 1.f, cy - r + 1.f, 2.f * r - 2.f, 2.f * r - 2.f, 2.f);
+        g.fillEllipse (pos - r, cy - r, 2.f * r, 2.f * r);
     }
 
     void drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bool over, bool) override
     {
         auto r = b.getLocalBounds().toFloat();
-        const float sw = 34.f, sh = 18.f;
+        const float sw = 30.f, sh = 16.f;
         juce::Rectangle<float> pill (r.getX(), r.getCentreY() - sh * 0.5f, sw, sh);
         const bool on = b.getToggleState();
-        g.setColour (on ? Pal::accent : Pal::field.brighter (0.2f));
+        g.setColour (on ? Pal::accent : Pal::line.brighter (0.3f));
         g.fillRoundedRectangle (pill, sh * 0.5f);
         g.setColour (juce::Colours::white);
-        g.fillEllipse (on ? pill.getRight() - sh + 2.f : pill.getX() + 2.f, pill.getY() + 2.f, sh - 4.f, sh - 4.f);
+        g.fillEllipse (on ? pill.getRight() - sh + 2.5f : pill.getX() + 2.5f, pill.getY() + 2.5f, sh - 5.f, sh - 5.f);
         g.setColour (over || on ? Pal::text : Pal::dim);
-        g.setFont (13.f);
-        g.drawText (b.getButtonText(), r.withTrimmedLeft (sw + 9.f).toNearestInt(), juce::Justification::centredLeft, true);
+        g.setFont (uiFont (13.f));
+        g.drawText (b.getButtonText(), r.withTrimmedLeft (sw + 8.f).toNearestInt(), juce::Justification::centredLeft, true);
     }
 
+    // "primary" özelliği olan buton dolgulu (vurgu rengi), diğerleri hayalet
     void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool over, bool down) override
     {
         auto r = b.getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (down ? c.brighter (0.18f) : over ? c.brighter (0.09f) : c);
-        g.fillRoundedRectangle (r, 7.f);
-        g.setColour (Pal::stroke);
-        g.drawRoundedRectangle (r, 7.f, 1.f);
+        if (b.getProperties()["primary"])
+        {
+            g.setColour (down ? Pal::accent.darker (0.15f) : over ? Pal::accent.brighter (0.12f) : Pal::accent);
+            g.fillRoundedRectangle (r, 9.f);
+            return;
+        }
+        g.setColour (down ? Pal::text.withAlpha (0.12f) : over ? Pal::text.withAlpha (0.07f) : juce::Colours::transparentBlack);
+        g.fillRoundedRectangle (r, 9.f);
+        g.setColour (Pal::line.brighter (0.15f));
+        g.drawRoundedRectangle (r, 9.f, 1.f);
+        juce::ignoreUnused (c);
     }
 
     void drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& cb) override
     {
         auto r = juce::Rectangle<float> (0.f, 0.f, (float) w, (float) h).reduced (0.5f);
         g.setColour (cb.findColour (juce::ComboBox::backgroundColourId));
-        g.fillRoundedRectangle (r, 7.f);
+        g.fillRoundedRectangle (r, 9.f);
         g.setColour (cb.findColour (juce::ComboBox::outlineColourId));
-        g.drawRoundedRectangle (r, 7.f, 1.f);
+        g.drawRoundedRectangle (r, 9.f, 1.f);
         juce::Path p;
         const float ax = (float) w - 15.f, ay = (float) h * 0.5f;
-        p.addTriangle (ax - 4.f, ay - 2.f, ax + 4.f, ay - 2.f, ax, ay + 3.f);
+        p.startNewSubPath (ax - 4.f, ay - 2.f); p.lineTo (ax, ay + 2.f); p.lineTo (ax + 4.f, ay - 2.f);
         g.setColour (cb.findColour (juce::ComboBox::arrowColourId));
-        g.fillPath (p);
+        g.strokePath (p, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    void positionComboBoxText (juce::ComboBox& cb, juce::Label& l) override
+    {
+        l.setBounds (12, 1, cb.getWidth() - 34, cb.getHeight() - 2);
+        l.setFont (getComboBoxFont (cb));
     }
 
     void fillTextEditorBackground (juce::Graphics& g, int w, int h, juce::TextEditor& t) override
     {
         g.setColour (t.findColour (juce::TextEditor::backgroundColourId));
-        g.fillRoundedRectangle (0.f, 0.f, (float) w, (float) h, 7.f);
+        g.fillRoundedRectangle (0.f, 0.f, (float) w, (float) h, 9.f);
     }
-
     void drawTextEditorOutline (juce::Graphics& g, int w, int h, juce::TextEditor& t) override
     {
         g.setColour (t.findColour (t.hasKeyboardFocus (true) ? juce::TextEditor::focusedOutlineColourId
                                                               : juce::TextEditor::outlineColourId));
-        g.drawRoundedRectangle (0.5f, 0.5f, (float) w - 1.f, (float) h - 1.f, 7.f, 1.f);
+        g.drawRoundedRectangle (0.5f, 0.5f, (float) w - 1.f, (float) h - 1.f, 9.f, 1.f);
+    }
+
+    void drawCallOutBoxBackground (juce::CallOutBox&, juce::Graphics& g, const juce::Path& path, juce::Image&) override
+    {
+        g.setColour (Pal::card);
+        g.fillPath (path);
+        g.setColour (Pal::line.brighter (0.2f));
+        g.strokePath (path, juce::PathStrokeType (1.f));
     }
 };

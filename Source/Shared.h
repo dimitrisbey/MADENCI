@@ -3,6 +3,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -10,17 +11,27 @@
 
 enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, NumFx = 3 };
 
-struct ParamDef { const char* name; float mn, mx, def; };
+struct ParamDef { const char* name; float mn, mx, def, step; };
 struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[2]; double defLen, maxLen; };
 
 inline const FxInfo& fxInfo (int t)
 {
     static const FxInfo info[NumFx] = {
-        { "Reverse Reverb", 0xff8e5bd6, { { "Oda", 0.1f, 1.0f, 0.7f },       { "Seviye", 0.0f, 1.5f, 0.8f } }, 0.6, 0.9 },
-        { "Stutter",        0xffe0a030, { { "BPM", 40.f, 240.f, 120.f },       { "Karışım", 0.0f, 1.0f, 1.0f } }, 1.0, 30.0 },
-        { "Kalın Ses",      0xff2fa4a9, { { "Pitch (st)", -12.f, 0.f, -5.f },  { "Seviye", 0.0f, 1.5f, 0.7f } }, 1.0, 600.0 }
+        { "Reverse Reverb", 0xffa78bfa, { { "Oda", 0.1f, 1.0f, 0.7f, 0.01f },        { "Seviye", 0.0f, 1.5f, 0.8f, 0.01f } }, 0.6, 0.9 },
+        { "Stutter",        0xfff5b544, { { "Tekrar", 1.f, 16.f, 4.f, 1.f },         { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 0.35, 3.0 },
+        { "Kalın Ses",      0xff34d3c6, { { "Pitch (st)", -12.f, 0.f, -5.f, 0.1f },  { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 1.0, 600.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
+}
+
+// Stutter hızı: nota değeri, çeyrek nota cinsinden (1/6, 1/12, 1/24 üçlemelerdir)
+struct NoteDef { const char* name; double beats; };
+constexpr int kNumNotes = 8;
+inline const NoteDef& noteDef (int i)
+{
+    static const NoteDef n[kNumNotes] = { { "1/2", 2.0 }, { "1/4", 1.0 }, { "1/6", 2.0 / 3 }, { "1/8", 0.5 },
+                                          { "1/12", 1.0 / 3 }, { "1/16", 0.25 }, { "1/24", 1.0 / 6 }, { "1/32", 0.125 } };
+    return n[juce::jlimit (0, kNumNotes - 1, i)];
 }
 
 struct Effect
@@ -28,17 +39,65 @@ struct Effect
     int id = 0, type = 0;
     double start = 0.0, length = 0.5;   // saniye, host timeline
     float p[2] = { 0.f, 0.f };
-    int div = 1;            // Stutter: 0 = 1/4, 1 = 1/8, 2 = 1/16
-    bool autoBpm = true;    // Stutter: BPM'i host projesinden al (p[0] sadece elle modda kullanılır)
+    int div = 3;                        // Stutter: noteDef() indeksi
 };
 
-inline double stutterBeats (int div) { return 4.0 / (4 << juce::jlimit (0, 2, div)); }   // dilim uzunluğu, çeyrek nota cinsinden
+inline double effBpm (double host) { return host >= 20.0 ? host : 120.0; }   // host BPM vermiyorsa 120
 
-// Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir) ve son MIDI çıkışı burada durur.
+// Stutter: tek tekrarın süresi, tekrar sayısı (toplam ön süre 8 sn'yi geçmez)
+inline double stutterSlice (int div, double bpm) { return 60.0 / bpm * noteDef (div).beats; }
+inline int stutterReps (const Effect& e, double bpm)
+{
+    return juce::jlimit (1, juce::jmax (1, (int) (8.0 / stutterSlice (e.div, bpm))), juce::roundToInt (e.p[0]));
+}
+
+// Efektin dayandığı kaynak ses aralığı (saniye cinsinden uzunluk): bu aralık duyulmuş (önbellekte) olmalı
+inline double srcSeconds (const Effect& e, double bpm)
+{
+    if (e.type == ReverseReverb) return juce::jmin (e.length, 0.9);
+    if (e.type == Stutter) return juce::jmin (e.length, stutterSlice (e.div, bpm));
+    return 0.0;
+}
+// Efektin başlangıcından ÖNCE çalan süre (swell / stutter tekrarları)
+inline double leadSeconds (const Effect& e, double bpm)
+{
+    if (e.type == ReverseReverb) return juce::jmin (e.length, 0.9);
+    if (e.type == Stutter) return stutterReps (e, bpm) * stutterSlice (e.div, bpm);
+    return 0.0;
+}
+
+// Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir), son MIDI çıkışı ve ayarlar burada durur.
 inline juce::File cacheDir()
 {
     return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("MADENCI");
 }
+
+// Tüm instance'lar için ortak ayarlar
+struct Settings
+{
+    std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı MMC ile kendiliğinden tara
+    std::atomic<double> syncMs { 0.0 };     // imleç gecikmesi: ses cihazı + host tamponu kadar geriden gösterilir
+    static Settings& get() { static Settings s; return s; }
+    void save() const
+    {
+        cacheDir().createDirectory();
+        cacheDir().getChildFile ("settings.txt").replaceWithText ("auto=" + juce::String (autoPrime ? 1 : 0) + "\nsync=" + juce::String (syncMs.load()) + "\n");
+    }
+private:
+    Settings()
+    {
+        for (auto& l : juce::StringArray::fromLines (cacheDir().getChildFile ("settings.txt").loadFileAsString()))
+        {
+            const auto k = l.upToFirstOccurrenceOf ("=", false, false), v = l.fromFirstOccurrenceOf ("=", false, false);
+            if (k == "auto") autoPrime = v.getIntValue() != 0;
+            if (k == "sync") syncMs = juce::jlimit (0.0, 1000.0, v.getDoubleValue());
+        }
+    }
+};
+
+// Kaynak taraması sırasında vokal çıkışı susturulur. Süreli: arayüz ölürse kendiliğinden biter.
+inline std::atomic<juce::uint32> gSilentUntil { 0 };
+inline bool silentNow() { return (juce::int32) (gSilentUntil.load (std::memory_order_relaxed) - juce::Time::getMillisecondCounter()) > 0; }
 
 inline int nextEffectId() { static std::atomic<int> c { 1 }; return c++; }
 
@@ -54,63 +113,97 @@ inline Effect makeEffect (int type, double start)
 // Bir vokal track'inin (= plugin instance'ının) paylaşılan durumu. UI ve audio thread bunu kullanır.
 struct TrackState
 {
-    static constexpr int kBuckets = 90000;        // 30 dk
-    static constexpr double kBucketSec = 0.02;
+    static constexpr int kBuckets = 360000;       // 30 dk, 5 ms'lik waveform dilimleri (örnek sayısından bağımsız: dilim = 1/200 sn)
+    static constexpr int kPerSec = 200;
 
     // Kaynak ses önbelleği: mono int16, 64k'lık parçalar, sadece duyulan yerler için ayrılır (5 dk ≈ 26 MB).
-    static constexpr int kChunk = 1 << 16, kChunks = 4096;
+    // Her parça 256 örneklik sayfalara bölünür; sayfa ancak TAMAMI duyulunca "dolu" işaretlenir (kısmi veriyle swell üretilmez).
+    static constexpr int kChunkBits = 16, kChunk = 1 << kChunkBits, kChunks = 4096, kPageBits = 8;
+    struct Chunk
+    {
+        std::int16_t d[kChunk];
+        std::atomic<std::uint8_t> full[kChunk >> kPageBits];
+        Chunk() { std::memset (d, 0, sizeof (d)); for (auto& f : full) f.store (0, std::memory_order_relaxed); }
+    };
 
-    TrackState() : peaks (new std::atomic<float>[kBuckets]), audio (new std::atomic<std::int16_t*>[kChunks])
+    TrackState() : peaks (new std::atomic<float>[kBuckets]), audio (new std::atomic<Chunk*>[kChunks])
     {
         for (int i = 0; i < kBuckets; ++i) peaks[(size_t) i].store (-1.0f);   // -1 = henüz duyulmadı
         for (int i = 0; i < kChunks; ++i) audio[(size_t) i].store (nullptr);
     }
-    ~TrackState() { clearAudio(); }
+    ~TrackState() { for (int i = 0; i < kChunks; ++i) delete audio[(size_t) i].exchange (nullptr); }
 
-    std::int16_t* chunk (juce::int64 ci, bool create)
+    Chunk* chunk (juce::int64 ci, bool create)
     {
         if (ci < 0 || ci >= kChunks) return nullptr;
         auto* c = audio[(size_t) ci].load (std::memory_order_acquire);
         if (c != nullptr || ! create) return c;
-        auto* n = new std::int16_t[kChunk]();   // shortcut: audio thread'de ~1.5 sn'de bir ayırma, host'ta glitch olursa worker'a taşı
+        auto* n = new Chunk();   // shortcut: çoğu zaman worker önceden ayırır; seek sonrası audio thread'de ayırabilir, glitch olursa worker'a taşı
         if (audio[(size_t) ci].compare_exchange_strong (c, n, std::memory_order_acq_rel)) return n;
-        delete[] n;
+        delete n;
         return c;
     }
     void putAudio (juce::int64 pos, float x)   // audio thread
     {
-        if (auto* c = chunk (pos >> 16, true))
-            c[pos & (kChunk - 1)] = (std::int16_t) juce::roundToInt (juce::jlimit (-1.f, 1.f, x) * 32767.f);
+        if (auto* c = chunk (pos >> kChunkBits, true))
+            c->d[pos & (kChunk - 1)] = (std::int16_t) juce::roundToInt (juce::jlimit (-1.f, 1.f, x) * 32767.f);
     }
-    bool readAudio (juce::int64 pos, juce::int64 n, float* dst)   // false: bu aralık hiç duyulmamış
+    void markPage (juce::int64 lastSample)   // audio thread: sayfanın son örneği, sayfa baştan sona aynı oynatmada yazıldı
+    {
+        if (auto* c = chunk (lastSample >> kChunkBits, false))
+            c->full[(lastSample & (kChunk - 1)) >> kPageBits].store (1, std::memory_order_release);
+    }
+    bool readAudio (juce::int64 pos, juce::int64 n, float* dst) const   // false: bu aralık hiç duyulmamış
     {
         for (juce::int64 i = 0; i < n; ++i)
         {
-            auto* c = chunk ((pos + i) >> 16, false);
+            const auto p = pos + i;
+            if (p < 0 || p >> kChunkBits >= kChunks) return false;
+            auto* c = audio[(size_t) (p >> kChunkBits)].load (std::memory_order_acquire);
             if (c == nullptr) return false;
-            dst[i] = (float) c[(pos + i) & (kChunk - 1)] * (1.f / 32767.f);
+            dst[i] = (float) c->d[p & (kChunk - 1)] * (1.f / 32767.f);
         }
         return true;
     }
-    bool heard (juce::int64 pos, juce::int64 n, juce::int64 spb) const   // aralıktaki tüm waveform bucket'ları duyulmuş mu
+    bool captured (juce::int64 pos, juce::int64 n) const   // aralıktaki tüm sayfalar baştan sona duyulmuş mu
     {
-        for (auto b = pos / spb; b <= (pos + n - 1) / spb; ++b)
-            if (b >= kBuckets || peaks[(size_t) b].load (std::memory_order_relaxed) < 0.f) return false;
+        if (pos < 0 || n <= 0) return false;
+        for (auto p = pos >> kPageBits; p <= (pos + n - 1) >> kPageBits; ++p)
+        {
+            const auto ci = (p << kPageBits) >> kChunkBits;
+            if (ci >= kChunks) return false;
+            auto* c = audio[(size_t) ci].load (std::memory_order_acquire);
+            if (c == nullptr || c->full[p & ((kChunk >> kPageBits) - 1)].load (std::memory_order_acquire) == 0) return false;
+        }
         return true;
     }
-    void clearAudio() { for (int i = 0; i < kChunks; ++i) delete[] audio[(size_t) i].exchange (nullptr); }
-    void setAudioRate (double r) { if (audioSr != 0.0 && audioSr != r) clearAudio(); audioSr = r; }
+    bool capturedSec (double t0, double t1) const   // UI için, saniye cinsinden
+    {
+        const double r = rate.load();
+        return r > 0.0 && captured ((juce::int64) std::llround (t0 * r), juce::jmax<juce::int64> (1, (juce::int64) std::llround ((t1 - t0) * r)));
+    }
+    void resetAudio()   // sample rate değişti: ses geçersiz, bellek serbest bırakılmaz (UI aynı anda okuyor olabilir)
+    {
+        for (int i = 0; i < kChunks; ++i)
+            if (auto* c = audio[(size_t) i].load())
+            {
+                std::memset (c->d, 0, sizeof (c->d));
+                for (auto& f : c->full) f.store (0);
+            }
+    }
+    void setAudioRate (double r) { if (audioSr != 0.0 && audioSr != r) resetAudio(); audioSr = r; rate = r; }
 
     juce::String trackId = juce::Uuid().toString();   // disk önbelleği anahtarı, proje durumunda saklanır
     double audioSr = 0.0;                             // önbellekteki sesin sample rate'i (workLock altında)
-    std::atomic<bool> dirty { false };
-    std::atomic<double> hostBpm { 0.0 };              // 0 = host vermiyor
+    std::atomic<double> rate { 0.0 };                 // audioSr'nin UI için okunabilir kopyası
+    std::atomic<bool> dirty { false }, calib { false };
+    std::atomic<double> hostBpm { 0.0 };              // 0 = host vermiyor (son bilinen değer projede saklanır)
 
     // Editör kapanıp açılınca / proje yeniden açılınca kaybolmasın diye editörün değil track'in durumu (sadece message thread)
     struct Ui { double viewStart = 0.0, pps = 80.0; int selId = -1; std::weak_ptr<TrackState> selTrack; } ui;
 
     juce::String name;
-    std::atomic<int> readyIds[32] {};   // swell'i hazır olan reverse reverb efekt id'leri
+    std::atomic<int> readyIds[32] {};   // hazır (render edilmiş) reverse reverb / stutter efekt id'leri
     void setReady (int id, bool on)
     {
         for (auto& r : readyIds) { int v = r.load(); if (v == id) { if (! on) r.store (0); return; } }
@@ -119,9 +212,13 @@ struct TrackState
     bool isReady (int id) const { for (auto& r : readyIds) if (r.load() == id) return true; return false; }
 
     std::atomic<bool> alive { true }, playing { false };
-    std::atomic<double> playTime { 0.0 };
+    std::atomic<juce::uint32> blockMs { 0 };   // son process çağrısı: host durunca process çağırmayabilir
+    std::atomic<double> playTime { 0.0 };      // son bloğun başlangıç konumu (sn)
+    std::atomic<double> playWall { 0.0 };      // o bloğun işlendiği duvar saati (sn, hi-res)
+    bool isPlaying() const { return playing.load() && juce::Time::getMillisecondCounter() - blockMs.load() < 300; }
+
     std::unique_ptr<std::atomic<float>[]> peaks;
-    std::unique_ptr<std::atomic<std::int16_t*>[]> audio;
+    std::unique_ptr<std::atomic<Chunk*>[]> audio;
 
     std::shared_ptr<const std::vector<Effect>> getEffects()
     {
@@ -178,8 +275,9 @@ private:
     int counter = 0;
 };
 
-// Host'ta konum değiştirmek için: VST3 bunu desteklemez, bu yüzden MIDI Machine Control (MMC Locate) gönderilir.
-// Studio One: Seçenekler > Harici Cihazlar > Ekle > PreSonus > MMC, "Receive From" = bu çıkışın bağlı olduğu port.
+// Host'u MIDI Machine Control (MMC) ile yönetmek için: VST3 host'a konum / transport komutu veremez, MMC verir.
+// loopMIDI portu -> Studio One: Seçenekler > Harici Cihazlar > Ekle > PreSonus > MMC, "Receive From" = bu port.
+// Kullanılan komutlar: Locate (atla), Play, Stop. Hepsi plugin içinden: ruler'a tık, boşluk tuşu, otomatik kaynak taraması, döngü.
 class HostSeek
 {
 public:
@@ -249,6 +347,8 @@ public:
         out->sendMessageNow (juce::MidiMessage::createSysExMessage (d, (int) sizeof (d)));
         return true;
     }
+    bool play() { return command (0x02); }
+    bool stop() { return command (0x01); }
 
 private:
     mutable juce::CriticalSection cs;

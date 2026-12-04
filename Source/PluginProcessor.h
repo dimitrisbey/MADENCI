@@ -60,11 +60,24 @@ public:
 
     std::shared_ptr<TrackState> state;
 
+    // Test / araç: worker'ı beklemeden hazırlıkları şimdi üret (workLock altında)
+    void refreshNow() { const juce::ScopedLock l (workLock); refreshPreps(); }
+
 private:
-    // Reverse reverb swell'i arka plan thread'inde, track'in önbelleğindeki (diske de yazılan) kaynak sesten üretilir.
-    // Parametre değişince / proje yeniden açılınca tekrar dinletmek gerekmez: kaynak bir kez duyulduysa swell ~100 ms içinde hazır olur.
-    struct Swell { int id = -1; juce::int64 start = 0, len = 0; float room = 0.f; std::vector<float> sw[2]; };
-    using SwellSet = std::vector<std::shared_ptr<const Swell>>;
+    // Reverse reverb swell'i ve stutter tekrarları arka plan thread'inde, track'in önbelleğindeki (diske de yazılan) kaynak sesten
+    // ÖNCEDEN üretilir; çalma sırasında audio thread sadece okur. Kaynak yakalandıysa (tarama / önceki oynatma) ilk dinlemede de doğru çalar.
+    // Efektin konumu / uzunluğu / ayarı değiştiyse eski hazırlık ASLA çalınmaz (Key eşleşmezse susar), ~25 ms içinde yenisi gelir.
+    struct Key
+    {
+        int type = -1;
+        juce::int64 s = 0, n = 0;   // kaynak başlangıcı / uzunluğu (örnek)
+        float a = 0.f;              // reverse reverb: oda, stutter: tekrar sayısı
+        int div = 0;
+        double bpm = 0.0;
+        bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm; }
+    };
+    struct Prep { int id = -1; Key key; juce::int64 t0 = 0; std::vector<float> d[2]; };
+    using PrepSet = std::vector<std::shared_ptr<const Prep>>;
 
     struct Worker : juce::Thread
     {
@@ -72,29 +85,35 @@ private:
         void run() override { owner.work (*this); }
         MadenciProcessor& owner;
     };
+    struct Play { const Prep* p; float gain; };
 
     double sr = 44100.0, bpmHost = 0.0;
-    juce::int64 spb = 882, expectedPos = 0, internalPos = 0;
+    juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0, curBucket = -1;
+    float curPeak = 0.f;
     bool hasExpected = false;
+    int clickLeft = 0, clickLen = 1;
 
-    std::vector<float> sbuf[2];
     std::shared_ptr<const std::vector<Effect>> fx;
     PitchShifter ps[2];
-    int stutId = -1, stutPos = 0, stutLen = 1, thickId = -1;
+    int thickId = -1;
+    std::vector<Play> plays;
 
     juce::SpinLock swLock;
-    std::shared_ptr<const SwellSet> swPub = std::make_shared<SwellSet>(), swCur = swPub;
-    std::vector<std::shared_ptr<const SwellSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
-    juce::CriticalSection workLock;                         // sr / spb / önbellek: worker ile prepareToPlay / setState arasında
+    std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;
+    std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
+    juce::CriticalSection workLock;                         // sr / önbellek: worker ile prepareToPlay / setState arasında
     std::atomic<int> refreshTick { 0 };
     std::atomic<juce::uint32> lastPlayMs { 0 };
+    std::atomic<juce::int64> playPos { 0 };
     int lastTick = 0;
     Worker worker { *this };
 
+    Key keyOf (const Effect&, double bpm) const;
     void resetDsp();
     void work (juce::Thread&);
-    void refreshSwells();
-    std::shared_ptr<const Swell> renderSwell (const Effect&, juce::int64 start, juce::int64 len);
+    void refreshPreps();
+    std::shared_ptr<const Prep> renderSwell (const Effect&, const Key&);
+    std::shared_ptr<const Prep> renderStutter (const Effect&, const Key&);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
 };
