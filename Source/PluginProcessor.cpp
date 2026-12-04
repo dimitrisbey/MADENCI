@@ -85,6 +85,7 @@ MadenciProcessor::MadenciProcessor()
 
 MadenciProcessor::~MadenciProcessor()
 {
+    HostSeek::get().unbind (getDocumentController());
     state->alive = false;
     worker.stopThread (3000);
     if (state->dirty.load()) saveCache (*state);
@@ -367,7 +368,6 @@ void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
     juce::XmlElement xml ("MADENCI");
     xml.setAttribute ("ver", 2);
     xml.setAttribute ("name", state->name);
-    xml.setAttribute ("midiOut", HostSeek::get().current());
     xml.setAttribute ("bpm", state->hostBpm.load());
     {
         const juce::ScopedLock l (workLock);
@@ -401,11 +401,6 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
     const int ver = xml->getIntAttribute ("ver", 1);
     state->name = xml->getStringAttribute ("name", state->name);
     if (state->hostBpm.load() <= 0.0) state->hostBpm = xml->getDoubleAttribute ("bpm", 0.0);
-    if (! HostSeek::get().isOpen())
-    {
-        const auto m = xml->getStringAttribute ("midiOut");
-        if (m.isNotEmpty()) HostSeek::get().open (m);
-    }
 
     auto id = xml->getStringAttribute ("trackId");
     if (id.isNotEmpty())
@@ -445,3 +440,12 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MadenciProcessor(); }
+
+// ARA2: ses işleme / analiz yok, doküman controller yalnızca host'un playback controller'ına erişim için; arşiv boş.
+struct MadenciARA : juce::ARADocumentControllerSpecialisation
+{
+    using ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
+    bool doRestoreObjectsFromStream (juce::ARAInputStream&, const juce::ARARestoreObjectsFilter*) override { return true; }
+    bool doStoreObjectsToStream (juce::ARAOutputStream&, const juce::ARAStoreObjectsFilter*) override { return true; }
+};
+const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory() { return juce::ARADocumentControllerSpecialisation::createARAFactory<MadenciARA>(); }

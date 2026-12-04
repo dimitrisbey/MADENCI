@@ -46,7 +46,6 @@ private:
     juce::TooltipWindow tooltip { this, 450 };
     TimelineComponent timeline;
     juce::TextEditor nameBox;
-    juce::ComboBox seekBox;
     juce::ToggleButton autoBtn;
     juce::TextButton scanBtn { "Tara" }, syncBtn, primeBtn { "Şimdi tara" };
     IconButton prevBtn, playBtn, loopBtn, listenBtn, dupBtn, delBtn;

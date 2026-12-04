@@ -11,13 +11,20 @@ FetchContent_Declare(JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
     GIT_TAG 8.0.6
     GIT_SHALLOW ON)
-FetchContent_MakeAvailable(JUCE)
+FetchContent_Declare(ARA_SDK
+    GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
+    GIT_TAG releases/2.2.0   # JUCE 8.0.6'nın beklediği sürüm
+    GIT_SUBMODULES "ARA_API;ARA_Library"
+    GIT_SHALLOW ON)
+FetchContent_MakeAvailable(JUCE ARA_SDK)
+juce_set_ara_sdk_path(${ara_sdk_SOURCE_DIR})
 
 juce_add_plugin(MADENCI
     COMPANY_NAME "Madenci"
     PLUGIN_MANUFACTURER_CODE Mden
     PLUGIN_CODE Mdnc
     FORMATS VST3
+    IS_ARA_EFFECT TRUE
     PRODUCT_NAME "MADENCI"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE

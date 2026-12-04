@@ -15,11 +15,11 @@ public:
     ~TimelineComponent() override { cancelJob(); ownTrack->calib = false; stopTimer(); }
 
     std::function<void()> onSelectionChanged;
-    std::function<void()> onNoSeekOutput;   // atlama / transport için MIDI çıkışı seçili değil
-    bool loopOn = false;                    // seçili efektin etrafını döngüye al (MMC Locate ile)
+    std::function<void()> onNoSeekOutput;   // atlama / transport için ARA2 host bağlantısı yok
+    bool loopOn = false;                    // seçili efektin etrafını döngüye al (ARA konum isteği ile)
 
     //==============================================================
-    // Transport (hepsi MMC üzerinden host'a gider)
+    // Transport (hepsi ARA2 üzerinden host'a gider)
 
     bool isPlayingNow() const { return ownTrack->isPlaying(); }
 
@@ -30,7 +30,7 @@ public:
         return pendingValid ? pendingT : ownTrack->playTime.load();
     }
 
-    // host konumunu değiştir (MMC Locate); host durmuşsa çizgi hemen yeni yere gider
+    // host konumunu değiştir (ARA); host durmuşsa çizgi hemen yeni yere gider
     void seekTo (double t) { cancelJob(); aud = false; rawSeek (t); }
 
     void togglePlay()
@@ -54,7 +54,7 @@ public:
 
     //==============================================================
     // Kaynak taraması: reverse reverb / stutter, efektten ÖNCE çaldığı için kaynağın (efektten sonraki ses) önceden duyulmuş olmasını ister.
-    // Eksik aralıklar host MMC ile oynatılarak (vokal susturulmuş) yakalanır, bitince eski konuma dönülür.
+    // Eksik aralıklar host ARA ile oynatılarak (vokal susturulmuş) yakalanır, bitince eski konuma dönülür.
 
     bool busy() const { return jobOn; }
     juce::String jobText() const

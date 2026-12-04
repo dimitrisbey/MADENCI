@@ -50,7 +50,6 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     : AudioProcessorEditor (&p), proc (p), timeline (p.state)
 {
     setLookAndFeel (&look);
-    HostSeek::get().restoreLast();   // son seçilen MIDI çıkışı yeni instance'ta da açık gelsin
     addAndMakeVisible (timeline);
 
     nameBox.setText (proc.state->name, false);
@@ -58,25 +57,6 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     nameBox.setFont (uiFont (13.f));
     nameBox.onTextChange = [this] { proc.state->name = nameBox.getText(); };
     addAndMakeVisible (nameBox);
-
-    // MIDI çıkışı (loopMIDI): host'a konum / oynat / durdur komutları MMC ile gider
-    seekBox.addItem (TR ("MIDI: kapalı"), 1);
-    int id = 2;
-    for (auto& d : HostSeek::get().devices()) seekBox.addItem (TR ("MIDI → ") + d, id++);
-    {
-        const auto cur = HostSeek::get().current();
-        seekBox.setSelectedId (1, juce::dontSendNotification);
-        for (int i = 0; i < seekBox.getNumItems(); ++i)
-            if (cur.isNotEmpty() && seekBox.getItemText (i).endsWith (cur)) seekBox.setSelectedItemIndex (i, juce::dontSendNotification);
-    }
-    seekBox.onChange = [this]
-    {
-        const int i = seekBox.getSelectedItemIndex();
-        if (seekBox.getSelectedId() == 1) { HostSeek::get().open ({}); return; }
-        const auto name = seekBox.getItemText (i).fromFirstOccurrenceOf (TR ("MIDI → "), false, false);
-        if (! HostSeek::get().open (name)) { showToast (TR ("Çıkış açılamadı.")); seekBox.setSelectedId (1, juce::dontSendNotification); }
-    };
-    addAndMakeVisible (seekBox);
 
     // transport
     prevBtn.icon = Icon::prev();  prevBtn.setTooltip (TR ("Başa dön (Home)"));
@@ -93,7 +73,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     addAndMakeVisible (timeLabel);
 
     autoBtn.setButtonText (TR ("Otomatik hazırla"));
-    autoBtn.setTooltip (TR ("Efekt eklenince / değişince kaynak sesi MMC ile kendiliğinden tarar"));
+    autoBtn.setTooltip (TR ("Efekt eklenince / değişince kaynak sesi ARA ile kendiliğinden tarar"));
     autoBtn.setToggleState (Settings::get().autoPrime.load(), juce::dontSendNotification);
     autoBtn.onClick = [this] { Settings::get().autoPrime = autoBtn.getToggleState(); Settings::get().save(); };
     addAndMakeVisible (autoBtn);
@@ -148,7 +128,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     for (auto* b : { &delBtn, &dupBtn, &listenBtn }) addChildComponent (b);
 
     timeline.onSelectionChanged = [this] { refreshPanel(); };
-    timeline.onNoSeekOutput = [this] { showToast (TR ("Sağ üstten MIDI çıkışını seç (loopMIDI portu + Studio One MMC).")); };
+    timeline.onNoSeekOutput = [this] { showToast (TR ("ARA2 bağlantısı yok: MADENCI'yi host'ta ses olayına ARA uzantısı olarak ekle.")); };
     refreshPanel();
     timerCallback();
     startTimerHz (15);
@@ -295,7 +275,6 @@ void MadenciEditor::resized()
     top.removeFromLeft (12);
     timeLabel.setBounds (top.removeFromLeft (100));
 
-    seekBox.setBounds (top.removeFromRight (200));
     top.removeFromRight (8);
     syncBtn.setBounds (top.removeFromRight (118));
     top.removeFromRight (14);

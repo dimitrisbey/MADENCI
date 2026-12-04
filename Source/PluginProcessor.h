@@ -32,7 +32,7 @@ struct PitchShifter
     }
 };
 
-class MadenciProcessor : public juce::AudioProcessor
+class MadenciProcessor : public juce::AudioProcessor, public juce::AudioProcessorARAExtension
 {
 public:
     MadenciProcessor();
@@ -59,6 +59,9 @@ public:
     void setStateInformation (const void*, int) override;
 
     std::shared_ptr<TrackState> state;
+
+    // ARA2: host bu instance'ı dokümana bağlayınca transport isteklerinin yolu açılır
+    void didBindToARA() noexcept override { juce::AudioProcessorARAExtension::didBindToARA(); HostSeek::get().bind (getDocumentController()); }
 
     // Test / araç: worker'ı beklemeden hazırlıkları şimdi üret (workLock altında)
     void refreshNow() { const juce::ScopedLock l (workLock); refreshPreps(); }
