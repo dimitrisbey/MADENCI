@@ -32,6 +32,29 @@ struct PitchShifter
     }
 };
 
+// Efektin kendi sesine uygulanan FAN (kesik kesik tremolo) ve PAN otomasyonu. a / len: sesin başlangıcı / uzunluğu (örnek)
+struct Mod
+{
+    const Effect* e = nullptr;
+    double a = 0.0, len = 1.0, cyc = 1.0, edge = 0.0;   // cyc: FAN döngüsü (örnek), edge: kenar yumuşatma (döngü oranı)
+    bool fan = false, pan = false;
+
+    static Mod make (const Effect& e, double a, double len, double bpm, double sr)
+    {
+        Mod m;
+        m.e = &e; m.a = a; m.len = juce::jmax (1.0, len);
+        m.fan = e.fan; m.pan = hasPan (e);
+        m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
+        m.edge = juce::jmin (0.25, 0.002 * sr / m.cyc);
+        return m;
+    }
+    void apply (juce::int64 t, float* s) const
+    {
+        if (fan) { const float g = fanGain (((double) t - a) / cyc, e->fanDepth, edge); s[0] *= g; s[1] *= g; }
+        if (pan) { float gl, gr; panGains (e->pan, ((double) t - a) / len, gl, gr); s[0] *= gl; s[1] *= gr; }
+    }
+};
+
 constexpr int kAux = 8;   // bus desteği: her biri ayrı lane olan ek (sidechain) girişler
 
 class MadenciProcessor : public juce::AudioProcessor
@@ -46,6 +69,7 @@ public:
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
+    void updateTrackProperties (const TrackProperties&) override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "MADENCI"; }
     bool acceptsMidi() const override { return false; }
@@ -88,7 +112,8 @@ private:
         void run() override { owner.work (*this); }
         MadenciProcessor& owner;
     };
-    struct Play { const Prep* p; float gain; };
+    struct Play { const Prep* p; float gain; Mod mod; };
+    struct Live { const Effect* e; Mod mod; juce::int64 a, b; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan (a..b örnek aralığı)
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -99,6 +124,9 @@ private:
         PitchShifter ps[2];
         int thickId = -1;
         std::vector<Play> plays;
+        std::vector<Live> live;
+        std::vector<float> ring[2];   // Tape Stop: giriş geçmişi (mutlak örnek konumuyla indekslenir)
+        juce::int64 ringMask = 0;
         juce::SpinLock swLock;
         std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;
         std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
@@ -113,7 +141,7 @@ private:
 
     double sr = 44100.0, bpmHost = 0.0;
     juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0;
-    bool hasExpected = false;
+    bool hasExpected = false, hostNamed = false;
     int clickLeft = 0, clickLen = 1;
 
     juce::CriticalSection workLock;                         // sr / önbellek: worker ile prepareToPlay / setState arasında

@@ -121,14 +121,41 @@ namespace Icon
         p.addTriangle (.72f, .86f, .52f, .52f, .92f, .52f);
         return p;
     }
+    inline juce::Path clock();
+    inline juce::Path reel()      // makara (Tape Stop)
+    {
+        juce::Path c, p; c.addEllipse (.14f, .14f, .72f, .72f);
+        p = stroked (c, .09f);
+        p.addEllipse (.42f, .42f, .16f, .16f);
+        for (int k = 0; k < 3; ++k)
+        {
+            juce::Path h; h.addEllipse (.455f, .22f, .09f, .09f);
+            h.applyTransform (juce::AffineTransform::rotation ((float) k * juce::MathConstants<float>::twoPi / 3.f, .5f, .5f));
+            p.addPath (h);
+        }
+        return p;
+    }
+    inline juce::Path fan()       // pervane (Fan)
+    {
+        juce::Path p;
+        for (int k = 0; k < 3; ++k)
+        {
+            juce::Path b; b.addEllipse (.37f, .08f, .26f, .36f);
+            b.applyTransform (juce::AffineTransform::rotation ((float) k * juce::MathConstants<float>::twoPi / 3.f, .5f, .5f));
+            p.addPath (b);
+        }
+        p.addEllipse (.43f, .43f, .14f, .14f);
+        return p;
+    }
     inline juce::Path forParam (const juce::String& n)
     {
         if (n.startsWith ("Oda")) return room();
         if (n.startsWith ("Tekrar")) return repeat();
         if (n.startsWith ("Pitch")) return pitch();
+        if (n.startsWith (TR ("Başlangıç")) || n.startsWith (TR ("Bitiş"))) return clock();
+        if (n.startsWith ("Derinlik")) return swell();
         return speaker();
     }
-    inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : layers(); }
     inline juce::Path clock()
     {
         juce::Path c, h; c.addEllipse (.16f, .16f, .68f, .68f);
@@ -137,6 +164,8 @@ namespace Icon
         return p;
     }
 }
+
+namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : fan(); } }
 
 struct IconButton : juce::Button
 {

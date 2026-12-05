@@ -261,16 +261,7 @@ public:
 
     void modify (const std::shared_ptr<TrackState>& t, int id, const std::function<void (Effect&)>& fn)
     {
-        auto v = *t->getEffects();
-        for (auto& e : v)
-            if (e.id == id)
-            {
-                fn (e);
-                e.start = juce::jmax (0.0, e.start);
-                e.length = juce::jlimit (0.05, fxInfo (e.type).maxLen, e.length);
-                break;
-            }
-        t->setEffects (std::move (v));
+        editEffect (t, id, fn);
         touch();
     }
 
@@ -295,6 +286,24 @@ public:
     void toggleMute (const std::shared_ptr<TrackState>& t, int id)
     {
         modify (t, id, [] (Effect& f) { f.muted = ! f.muted; });
+    }
+
+    void toggleFan (const std::shared_ptr<TrackState>& t, int id)
+    {
+        modify (t, id, [] (Effect& f) { f.fan = ! f.fan; });
+        select (t, id);   // kontrol paneli yenilensin
+    }
+
+    // Efektin göründüğü yere kaydır (kaynak / tekrar bölgesi dahil)
+    void goTo (const std::shared_ptr<TrackState>& t, int id)
+    {
+        for (const auto& e : *t->getEffects())
+            if (e.id == id)
+            {
+                const double a = e.start - leadSeconds (e, effBpm (t->hostBpm)), vis = (getWidth() - headerW) / pps;
+                if (a < viewStart || e.start + e.length > viewStart + vis) viewStart = juce::jmax (0.0, a - vis * 0.15);
+            }
+        repaint();
     }
 
     bool allMuted() const
@@ -384,6 +393,19 @@ public:
         auto h = hitTest (e.getPosition());
         dragMode = 0; panning = false; scrubbing = false; emptyClick = false;
 
+        if (e.x < headerW && e.y >= rulerH)   // sol başlık: efekt ikonu (tık = git, sağ tık = menü) ya da track'i sürükleyip sırala
+        {
+            const auto hh = headerHit (e.getPosition());
+            if (hh.id >= 0)
+            {
+                select (hh.track, hh.id);
+                if (e.mods.isPopupMenu()) showPop (hh, e.getPosition(), 0.0); else goTo (hh.track, hh.id);
+                return;
+            }
+            select (nullptr, -1);
+            if (hh.track != nullptr && ! e.mods.isPopupMenu()) { dragTrack = hh.track; dragMode = 4; repaint(); }
+            return;
+        }
         if (e.y < rulerH && e.x >= headerW && ! e.mods.isPopupMenu())
         {
             scrubbing = true; lastScrubMs = juce::Time::getMillisecondCounter();
@@ -424,6 +446,7 @@ public:
     {
         if (e.x < headerW && e.y >= rulerH)   // kanal adına çift tık: yeniden adlandır
         {
+            if (headerHit (e.getPosition()).id >= 0) return;
             const int l = laneAt (e.y);
             auto tr = visibleTracks();
             if (l >= 0)
@@ -460,6 +483,20 @@ public:
         }
         if (dragMode == 0 || dragTrack == nullptr) return;
 
+        if (dragMode == 4)   // track sırası: sürüklenen kanal farenin geldiği sıraya geçer
+        {
+            auto tr = visibleTracks();
+            const int l = juce::jlimit (0, (int) tr.size() - 1, (e.y - rulerH) / laneHeight ((int) tr.size()));
+            const auto it = std::find (tr.begin(), tr.end(), dragTrack);
+            if (it != tr.end() && tr[(size_t) l] != dragTrack)
+            {
+                tr.erase (it);
+                tr.insert (tr.begin() + l, dragTrack);
+                Registry::get().reorder (tr);
+                repaint();
+            }
+            return;
+        }
         if (dragMode == 1)   // dikey sürükleme: efekti başka vokal kanalına taşı
         {
             const int l = laneAt (e.y);
@@ -486,14 +523,17 @@ public:
         if (scrubbing) seekTo (xToTime (e.x));
         else if (panning && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
         dragMode = 0; panning = false; scrubbing = false; emptyClick = false; dragTrack = nullptr;
+        repaint();
     }
 
     void mouseMove (const juce::MouseEvent& e) override
     {
         const auto h = hitTest (e.getPosition());
         const bool ruler = e.y < rulerH && e.x >= headerW;
+        const bool head = e.x < headerW && e.y >= rulerH;
         setMouseCursor (h.part >= 2 ? juce::MouseCursor::LeftRightResizeCursor
-                                    : ruler ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+                        : head ? (headerHit (e.getPosition()).id >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::UpDownResizeCursor)
+                        : ruler ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
     }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
@@ -524,7 +564,7 @@ public:
     void resized() override { pop.setBounds (getLocalBounds()); }
 
 private:
-    static constexpr int headerW = 124, rulerH = 30;
+    static constexpr int headerW = 148, rulerH = 30;
     Pop pop;
     juce::TextEditor renameBox;
     std::shared_ptr<TrackState> renaming;
@@ -547,7 +587,7 @@ private:
     int& selId = ownTrack->ui.selId;
     double& viewStart = ownTrack->ui.viewStart;
     double& pps = ownTrack->ui.pps;
-    int dragId = -1, dragMode = 0, panX0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ
+    int dragId = -1, dragMode = 0, panX0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası
     bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false;
     double pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     double clock = 0.0, clkOff = 0.0, clkWall = 0.0, clkPt = 0.0;
@@ -764,6 +804,35 @@ private:
         return h;
     }
 
+    // Başlıktaki efekt ikonları: isim satırının altında, sığmazsa küçülerek dizilir
+    static std::vector<juce::Rectangle<int>> iconRects (juce::Rectangle<int> head, int n)
+    {
+        std::vector<juce::Rectangle<int>> v;
+        const auto a = head.withTrimmedTop (36).reduced (10, 2).withTrimmedBottom (4);
+        for (int s = 22; s >= 12; --s)
+        {
+            const int cols = a.getWidth() / (s + 4), rows = a.getHeight() / (s + 4);
+            if (cols * rows < n && s > 12) continue;
+            for (int i = 0; i < n && i < cols * rows; ++i) v.push_back ({ a.getX() + (i % cols) * (s + 4), a.getY() + (i / cols) * (s + 4), s, s });
+            break;
+        }
+        return v;
+    }
+
+    Hit headerHit (juce::Point<int> p)   // id >= 0: efekt ikonu
+    {
+        Hit h;
+        auto tracks = visibleTracks();
+        const int lh = laneHeight ((int) tracks.size()), lane = (p.y - rulerH) / lh;
+        if (p.x >= headerW || p.y < rulerH || lane < 0 || lane >= (int) tracks.size()) return h;
+        h.track = tracks[(size_t) lane];
+        auto fx = h.track->getEffects();
+        const auto ir = iconRects ({ 0, rulerH + lane * lh, headerW, lh }, (int) fx->size());
+        for (size_t i = 0; i < ir.size(); ++i)
+            if (ir[i].contains (p)) { h.id = (*fx)[i].id; break; }
+        return h;
+    }
+
     int laneAt (int y)
     {
         const int n = (int) visibleTracks().size(), l = (y - rulerH) / laneHeight (n);
@@ -777,13 +846,15 @@ private:
         const juce::Colour g1 (0xff8e8e93), g2 (0xff58585d);
         if (id >= 0)
         {
-            bool muted = false;
-            for (auto& f : *track->getEffects()) if (f.id == id) muted = f.muted;
+            bool muted = false, fan = false, isFan = false;
+            for (auto& f : *track->getEffects()) if (f.id == id) { muted = f.muted; fan = f.fan; isFan = f.type == Fan; }
+            if (! isFan) it.push_back ({ TR (fan ? "FAN KAPA" : "FAN"), {}, fxC1 (Fan), fxC2 (Fan), 3 });
             it.push_back ({ TR (muted ? "SESİ AÇ" : "SUSTUR"), {}, g1, g2, 1 });
             it.push_back ({ TR ("SİL"), {}, juce::Colour (0xffff6961), juce::Colour (0xffd70015), 2 });
             pop.onPick = [this, track, id] (int r)
             {
                 if (r == 1) toggleMute (track, id);
+                else if (r == 3) toggleFan (track, id);
                 else { select (track, id); deleteSelected(); }
             };
             pop.open (std::move (it), true, p.toFloat());
@@ -890,7 +961,7 @@ private:
         auto head = r.removeFromLeft (headerW);
         const bool own = tr == ownTrack || tr->parent.lock() == ownTrack;
 
-        g.setColour (Pal::panel);
+        g.setColour (dragMode == 4 && tr == dragTrack ? Pal::card : Pal::panel);   // sürüklenen kanal belirgin
         g.fillRect (head);
         g.setColour (Pal::line);
         g.drawVerticalLine (head.getRight() - 1, (float) head.getY(), (float) head.getBottom());
@@ -899,6 +970,27 @@ private:
         g.setColour (own ? Pal::text : Pal::dim);
         g.setFont (uiFont (13.f, true));
         g.drawText (tr->displayName(), head.getX() + 28, head.getY() + 10, head.getWidth() - 34, 19, juce::Justification::left, true);
+
+        // efekt ikonları
+        auto fx = tr->getEffects();
+        const auto ir = iconRects (head, (int) fx->size());
+        for (size_t i = 0; i < ir.size(); ++i)
+        {
+            const auto& e = (*fx)[i];
+            const auto b = ir[i].toFloat();
+            const bool needs = e.type == ReverseReverb || e.type == Stutter;
+            const float al = (e.muted ? 0.55f : 1.f) * (! needs || tr->isReady (e.id) ? 1.f : 0.6f);
+            g.setGradientFill (juce::ColourGradient ((e.muted ? juce::Colour (0xff7c7c82) : fxC1 (e.type)).withAlpha (al), b.getX(), b.getY(),
+                                                     (e.muted ? juce::Colour (0xff4a4a4f) : fxC2 (e.type)).withAlpha (al), b.getRight(), b.getBottom(), false));
+            g.fillRoundedRectangle (b, b.getWidth() * 0.32f);
+            g.setColour (juce::Colours::white.withAlpha (al));
+            g.fillPath (Icon::fx (e.type), Icon::fx (e.type).getTransformToScaleToFit (b.reduced (b.getWidth() * 0.2f), true));
+            if (e.id == selId && tr == selTrack.lock())
+            {
+                g.setColour (juce::Colours::white);
+                g.drawRoundedRectangle (b.expanded (1.5f), b.getWidth() * 0.32f + 1.5f, 1.6f);
+            }
+        }
 
         g.setColour (index % 2 ? Pal::lane.brighter (0.015f) : Pal::lane);
         g.fillRect (r);
@@ -916,10 +1008,9 @@ private:
         g.drawHorizontalLine (r.getCentreY(), (float) r.getX(), (float) r.getRight());
 
         animating = false;
-        drawWave (g, *tr, r, own ? Pal::wave : Pal::faint.brighter (0.4f));
+        drawWave (g, *tr, r, Pal::wave);
 
         // efektler
-        auto fx = tr->getEffects();
         std::vector<int> rowOf;
         const int rows = layoutRows (*fx, rowOf);
         const double bpm = effBpm (tr->hostBpm);
@@ -972,6 +1063,8 @@ private:
             {
                 juce::String label = TR (fxInfo (e.type).name);
                 if (e.type == Stutter) label << "  " << noteDef (e.div).name << " ×" << stutterReps (e, bpm);
+                if (e.fan) label << "  " << (e.type == Fan ? "" : "FAN ") << noteDef (e.fanDiv).name;
+                if (hasPan (e)) label << "  PAN";
                 g.setColour (juce::Colours::white.withAlpha (e.muted ? 0.65f : 0.96f));
                 g.setFont (uiFont (11.5f, true));
                 g.drawText (label, b.reduced (11.f, 0.f).withHeight (juce::jmin (24.f, b.getHeight())).toNearestInt(), juce::Justification::centredLeft, true);

@@ -1,25 +1,31 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_devices/juce_audio_devices.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <vector>
 
 #define TR(s) juce::String::fromUTF8 (s)
 
-enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, NumFx = 3 };
+enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, NumFx = 5 };
 
-struct ParamDef { const char* name; float mn, mx, def, step; };
-struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[2]; double defLen, maxLen; };
+struct ParamDef { const char* name; float mn, mx, def, step; const char* unit = nullptr; };
+struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[3]; int n; double defLen, maxLen; };   // n: efektin kendi kontrol sayısı
 
 inline const FxInfo& fxInfo (int t)
 {
     static const FxInfo info[NumFx] = {
-        { "Reverse Reverb", 0xffbf5af2, { { "Oda", 0.1f, 1.0f, 0.7f, 0.01f },        { "Seviye", 0.0f, 1.5f, 0.8f, 0.01f } }, 0.6, 0.9 },
-        { "Stutter",        0xffff9f0a, { { "Tekrar", 1.f, 16.f, 4.f, 1.f },         { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 0.35, 3.0 },
-        { "Kalın Ses",      0xff30d158, { { "Pitch (st)", -12.f, 0.f, -5.f, 0.1f },  { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 1.0, 600.0 }
+        { "Reverse Reverb", 0xffbf5af2, { { "Oda", 0.1f, 1.0f, 0.7f, 0.01f },        { "Seviye", 0.0f, 1.5f, 0.8f, 0.01f } }, 2, 0.6, 0.9 },
+        { "Stutter",        0xffff9f0a, { { "Tekrar", 1.f, 16.f, 4.f, 1.f, " ×" },   { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 0.35, 3.0 },
+        { "Kalın Ses",      0xff30d158, { { "Pitch (st)", -12.f, 0.f, -5.f, 0.1f, " st" }, { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 2, 1.0, 600.0 },
+        // Tape Stop: kontrol 1 ("Bitiş") efektin uzunluğudur (ms), p[1] kullanılmaz; Seviye p[2]'de
+        { "Tape Stop",      0xffff375f, { { "Başlangıç", 0.f, 2000.f, 0.f, 1.f, " ms" }, { "Bitiş", 50.f, 3000.f, 400.f, 10.f, " ms" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 0.4, 3.0 },
+        // Fan: kendi kontrolü yok, FAN (hız + derinlik) her efektte ortak
+        { "Fan",            0xff5e5ce6, {}, 0, 1.0, 600.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
 }
@@ -34,14 +40,47 @@ inline const NoteDef& noteDef (int i)
     return n[juce::jlimit (0, kNumNotes - 1, i)];
 }
 
+constexpr int kPanN = 64;   // PANBOIII: efekt sesinin başından sonuna 64 noktalı pan eğrisi (-1 sol .. +1 sağ)
+
 struct Effect
 {
     int id = 0, type = 0;
     double start = 0.0, length = 0.5;   // saniye, host timeline
-    float p[2] = { 0.f, 0.f };
+    float p[3] = { 0.f, 0.f, 0.f };
     int div = 3;                        // Stutter: noteDef() indeksi
     bool muted = false;                 // susturulmuş efekt çalmaz, gri görünür
+    bool fan = false;                   // FAN: efektin sesine kesik kesik tremolo (Fan tipinde hep açık)
+    int fanDiv = 3;                     // FAN hızı: noteDef() indeksi
+    float fanDepth = 1.f;               // 0 = etkisiz, 1 = tam kesik
+    float pan[kPanN] = {};              // hepsi 0 = pan yok
 };
+
+inline bool hasPan (const Effect& e) { for (float v : e.pan) if (v != 0.f) return true; return false; }
+
+// Kontrol i'nin değeri / yazımı: Tape Stop'ta 1. kontrol efektin uzunluğudur (ms)
+inline float getParam (const Effect& e, int i) { return e.type == TapeStop && i == 1 ? (float) (e.length * 1000.0) : e.p[i]; }
+inline void setParam (Effect& e, int i, float v) { if (e.type == TapeStop && i == 1) e.length = v * 0.001; else e.p[i] = v; }
+
+inline const ParamDef kFanDepth { "Derinlik", 0.f, 1.f, 1.f, 0.01f };
+
+// FAN kazancı: cycles = döngü sayısı (1 döngü = bir nota süresi), yarısı açık yarısı kapalı; kenarlar 'edge' (döngü oranı) kadar yumuşatılır
+inline float fanGain (double cycles, float depth, double edge)
+{
+    const double ph = cycles - std::floor (cycles);
+    const double open = ph < 0.5 ? juce::jlimit (0.0, 1.0, juce::jmin (ph, 0.5 - ph) / juce::jmax (1e-9, edge)) : 0.0;
+    return 1.f - depth * (1.f - (float) open);
+}
+
+// Sabit güçlü pan, orta = 1.0. x: 0..1 (efekt sesi boyunca)
+inline void panGains (const float* pn, double x, float& gl, float& gr)
+{
+    const double f = juce::jlimit (0.0, 1.0, x) * (kPanN - 1);
+    const int i = juce::jmin (kPanN - 2, (int) f);
+    const float v = juce::jlimit (-1.f, 1.f, pn[i] + (pn[i + 1] - pn[i]) * (float) (f - i));
+    const float th = (v + 1.f) * juce::MathConstants<float>::pi * 0.25f;
+    gl = juce::MathConstants<float>::sqrt2 * std::cos (th);
+    gr = juce::MathConstants<float>::sqrt2 * std::sin (th);
+}
 
 inline double effBpm (double host) { return host >= 20.0 ? host : 120.0; }   // host BPM vermiyorsa 120
 
@@ -106,8 +145,10 @@ inline Effect makeEffect (int type, double start)
 {
     const auto& fi = fxInfo (type);
     Effect e;
-    e.id = nextEffectId(); e.type = type; e.start = start; e.length = fi.defLen;
-    e.p[0] = fi.p[0].def; e.p[1] = fi.p[1].def;
+    e.id = nextEffectId(); e.type = type; e.start = start;
+    for (int i = 0; i < 3; ++i) e.p[i] = fi.p[i].def;
+    e.length = fi.defLen;
+    e.fan = type == Fan;
     return e;
 }
 
@@ -204,6 +245,7 @@ struct TrackState
     struct Ui { double viewStart = 0.0, pps = 80.0; int selId = -1; std::weak_ptr<TrackState> selTrack; } ui;
 
     juce::String name;
+    std::atomic<int> order { 0 };           // listedeki sıra (küçük = üstte), proje durumunda saklanır
     std::weak_ptr<TrackState> parent;       // bus girişi (sidechain) lane'i ise: bağlı olduğu plugin instance'ının ana track'i
     std::atomic<bool> hidden { false };     // kullanılmayan bus girişi lane'i listede görünmez
     juce::String displayName() const { auto p = parent.lock(); return p != nullptr ? p->name + TR (" › ") + name : name; }
@@ -248,6 +290,21 @@ private:
     std::shared_ptr<const std::vector<Effect>> effects = std::make_shared<std::vector<Effect>>();
 };
 
+// Tek efekti değiştirir; konum / uzunluk sınırlarını korur (arayüzün her yerinden ortak)
+inline void editEffect (const std::shared_ptr<TrackState>& t, int id, const std::function<void (Effect&)>& fn)
+{
+    auto v = *t->getEffects();
+    for (auto& e : v)
+        if (e.id == id)
+        {
+            fn (e);
+            e.start = juce::jmax (0.0, e.start);
+            e.length = juce::jlimit (0.05, fxInfo (e.type).maxLen, e.length);
+            break;
+        }
+    t->setEffects (std::move (v));
+}
+
 // Aynı process'teki tüm MADENCI instance'ları. shortcut: sadece aynı process, host plugin'leri ayrı process'e izole ederse çalışmaz.
 class Registry
 {
@@ -258,11 +315,40 @@ public:
     {
         const juce::ScopedLock l (cs);
         t->name = nm.isEmpty() ? "Vokal " + juce::String (++counter) : nm;
+        t->order = ++seq;
         tracks.push_back (t);
     }
     std::vector<std::shared_ptr<TrackState>> list (bool includeHidden = false)
     {
         const juce::ScopedLock l (cs);
+        return sorted (includeHidden);
+    }
+    // Görünür track'lerin yeni sırası; gizliler olduğu yerde kalır
+    void reorder (const std::vector<std::shared_ptr<TrackState>>& visible)
+    {
+        const juce::ScopedLock l (cs);
+        auto all = sorted (true);
+        size_t k = 0;
+        for (auto& t : all)
+            if (! t->hidden && k < visible.size()) t = visible[k++];
+        int n = 0;
+        for (auto& t : all) t->order = ++n;
+        seq = juce::jmax (seq, n);
+    }
+    void setOrder (TrackState& t, int v)   // proje açılırken kayıtlı sıra
+    {
+        const juce::ScopedLock l (cs);
+        t.order = v;
+        seq = juce::jmax (seq, v);
+    }
+
+private:
+    juce::CriticalSection cs;
+    std::vector<std::weak_ptr<TrackState>> tracks;
+    int counter = 0, seq = 0;
+
+    std::vector<std::shared_ptr<TrackState>> sorted (bool includeHidden)   // cs altında
+    {
         std::vector<std::shared_ptr<TrackState>> out;
         for (auto it = tracks.begin(); it != tracks.end();)
         {
@@ -271,13 +357,9 @@ public:
             if (includeHidden || ! s->hidden) out.push_back (s);
             ++it;
         }
+        std::stable_sort (out.begin(), out.end(), [] (const auto& a, const auto& b) { return a->order.load() < b->order.load(); });
         return out;
     }
-
-private:
-    juce::CriticalSection cs;
-    std::vector<std::weak_ptr<TrackState>> tracks;
-    int counter = 0;
 };
 
 // Host'u MIDI Machine Control (MMC) ile yönetmek için: VST3 host'a konum / transport komutu veremez, MMC verir.

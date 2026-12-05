@@ -46,6 +46,83 @@ struct SyncPanel : juce::Component
     }
 };
 
+// PANBOIII: efekt sesinin başından sonuna pan eğrisi. Fareyle çiz, çift tık = sıfırla (merkez). Yukarı = sağ, aşağı = sol.
+struct PanEditor : juce::Component
+{
+    std::shared_ptr<TrackState> st;
+    int id;
+    juce::Colour col;
+    float v[kPanN] = {};
+    int last = -1;
+
+    PanEditor (std::shared_ptr<TrackState> s, const Effect& e) : st (std::move (s)), id (e.id), col (fxInfo (e.type).colour)
+    {
+        std::copy (std::begin (e.pan), std::end (e.pan), v);
+        setSize (360, 200);
+    }
+
+    juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedTop (34.f).reduced (16.f, 12.f); }
+    float yOf (float val) const { const auto r = plot(); return r.getCentreY() - val * r.getHeight() * 0.5f; }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = plot();
+        g.setColour (Pal::text);
+        g.setFont (uiFont (14.f, true).withExtraKerningFactor (0.12f));
+        g.drawText ("PANBOIII", 16, 8, 140, 22, juce::Justification::centredLeft, false);
+        g.setColour (Pal::dim);
+        g.setFont (uiFont (11.f));
+        g.drawText (TR ("Çiz · çift tık = sıfırla"), getLocalBounds().withTrimmedRight (16).withHeight (30), juce::Justification::centredRight, false);
+
+        g.setColour (Pal::field);
+        g.fillRoundedRectangle (r, 10.f);
+        g.setColour (juce::Colours::white.withAlpha (0.12f));
+        g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
+        g.setColour (Pal::dim);
+        g.setFont (uiFont (10.f, true));
+        g.drawText (TR ("SAĞ"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::topLeft, false);
+        g.drawText (TR ("SOL"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::bottomLeft, false);
+
+        juce::Path line, fill;
+        for (int i = 0; i < kPanN; ++i)
+        {
+            const float x = r.getX() + r.getWidth() * (float) i / (float) (kPanN - 1), y = yOf (v[i]);
+            if (i == 0) { line.startNewSubPath (x, y); fill.startNewSubPath (x, r.getCentreY()); fill.lineTo (x, y); }
+            else { line.lineTo (x, y); fill.lineTo (x, y); }
+        }
+        fill.lineTo (r.getRight(), r.getCentreY());
+        fill.closeSubPath();
+        g.setColour (juce::Colour (col).withAlpha (0.25f));
+        g.fillPath (fill);
+        g.setColour (juce::Colour (col).brighter (0.2f));
+        g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override { last = -1; draw (e.position); }
+    void mouseDrag (const juce::MouseEvent& e) override { draw (e.position); }
+    void mouseDoubleClick (const juce::MouseEvent&) override { std::fill (std::begin (v), std::end (v), 0.f); push(); }
+
+    void draw (juce::Point<float> p)
+    {
+        const auto r = plot();
+        const int i = juce::jlimit (0, kPanN - 1, juce::roundToInt ((p.x - r.getX()) / r.getWidth() * (float) (kPanN - 1)));
+        float val = juce::jlimit (-1.f, 1.f, (r.getCentreY() - p.y) / (r.getHeight() * 0.5f));
+        if (std::abs (val) < 0.05f) val = 0.f;   // merkeze yapış
+        const int from = last < 0 ? i : last;     // hızlı sürüklemede boşluk kalmasın: son noktadan doğrusal doldur
+        const float v0 = last < 0 ? val : v[from];
+        for (int k = juce::jmin (from, i); k <= juce::jmax (from, i); ++k)
+            v[k] = from == i ? val : v0 + (val - v0) * (float) (k - from) / (float) (i - from);
+        last = i;
+        push();
+    }
+
+    void push()
+    {
+        editEffect (st, id, [this] (Effect& f) { std::copy (std::begin (v), std::end (v), f.pan); });
+        repaint();
+    }
+};
+
 MadenciEditor::MadenciEditor (MadenciProcessor& p)
     : AudioProcessorEditor (&p), proc (p), timeline (p.state)
 {
@@ -102,23 +179,33 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     syncBtn.onClick = [this] { openSync(); };
     addAndMakeVisible (syncBtn);
 
-    // inspector
-    for (auto* k : { &k1, &k2 }) addChildComponent (k);
-    k1.onValueChange = [this] { applyParam (0, (float) k1.getValue()); };
-    k2.onValueChange = [this] { applyParam (1, (float) k2.getValue()); };
-
-    for (auto* l : { &selLabel, &status, &timeLabel }) addAndMakeVisible (l);
-    selLabel.setFont (uiFont (15.f, true));
-    status.setJustificationType (juce::Justification::centredRight);
-    status.setFont (uiFont (12.f));
-
-    for (int i = 0; i < kNumNotes; ++i) notes.items.add (noteDef (i).name);
-    notes.onPick = [this] (int d)
+    // efekt kontrolleri (sağdan kayan kart)
+    addChildComponent (panel);
+    for (int i = 0; i < 3; ++i) panel.k[i].onValueChange = [this, i] { applyParam (i, (float) panel.k[i].getValue()); };
+    panel.k[3].onValueChange = [this]
+    {
+        std::shared_ptr<TrackState> t; Effect e;
+        const float v = (float) panel.k[3].getValue();
+        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [v] (Effect& f) { f.fanDepth = v; });
+    };
+    for (int i = 0; i < kNumNotes; ++i) { panel.notes.items.add (noteDef (i).name); panel.fanNotes.items.add (noteDef (i).name); }
+    panel.notes.label = "HIZ";
+    panel.fanNotes.label = "FAN";
+    panel.notes.onPick = [this] (int d)
     {
         std::shared_ptr<TrackState> t; Effect e;
         if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [d] (Effect& f) { f.div = d; });
     };
-    addChildComponent (notes);
+    panel.fanNotes.onPick = [this] (int d)
+    {
+        std::shared_ptr<TrackState> t; Effect e;
+        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [d] (Effect& f) { f.fanDiv = d; });
+    };
+    panel.panBtn.onClick = [this] { openPan(); };
+
+    for (auto* l : { &status, &timeLabel }) addAndMakeVisible (l);
+    status.setJustificationType (juce::Justification::centredRight);
+    status.setFont (uiFont (12.f));
 
     timeline.onSelectionChanged = [this] { refreshPanel(); };
     timeline.onNoSeekOutput = [this] { showToast (TR ("Sağ üstten MIDI çıkışını seç (loopMIDI portu + Studio One MMC).")); };
@@ -145,58 +232,74 @@ void MadenciEditor::showToast (const juce::String& m)
     toastUntil = juce::Time::getMillisecondCounter() + 6000;
 }
 
+void MadenciEditor::openPan()
+{
+    std::shared_ptr<TrackState> t; Effect e;
+    if (timeline.getSelected (t, e))
+        juce::CallOutBox::launchAsynchronously (std::make_unique<PanEditor> (t, e), panel.panBtn.getScreenBounds(), nullptr);
+}
+
 void MadenciEditor::applyParam (int idx, float v)
 {
     std::shared_ptr<TrackState> t; Effect e;
     if (timeline.getSelected (t, e))
-        timeline.modify (t, e.id, [idx, v] (Effect& f) { f.p[idx] = v; });
+        timeline.modify (t, e.id, [idx, v] (Effect& f) { setParam (f, idx, v); });
 }
 
+// Seçime göre kartın içeriği ve görünen bölümleri; seçim yoksa kart (içeriğini koruyarak) çıkar
 void MadenciEditor::refreshPanel()
 {
     std::shared_ptr<TrackState> t; Effect e;
-    const bool has = timeline.getSelected (t, e);
-    if (has != hasSel) { hasSel = has; resized(); }
-    for (juce::Component* c : { (juce::Component*) &k1, (juce::Component*) &k2 })
-        c->setVisible (has);
-    notes.setVisible (has && e.type == Stutter);
-    selLabel.setVisible (has);
-
-    if (! has)
-    {
-        accent = Pal::faint;
-        repaint();
-        return;
-    }
+    if (! timeline.getSelected (t, e)) { panel.slideOut(); return; }
 
     const auto& fi = fxInfo (e.type);
-    accent = juce::Colour (fi.colour);
-    selLabel.setFont (uiFont (15.f, true));
-    selLabel.setColour (juce::Label::textColourId, Pal::text);
-    selLabel.setText (TR (fi.name) + "   " + t->displayName(), juce::dontSendNotification);
-    Knob* ks[2] = { &k1, &k2 };
-    for (int i = 0; i < 2; ++i)
+    panel.accent = juce::Colour (fi.colour);
+    panel.title.setText (TR (fi.name) + "   " + t->displayName(), juce::dontSendNotification);
+    auto setup = [] (Knob& k, const ParamDef& d, juce::Colour col)
     {
-        auto& k = *ks[i];
-        k.col = accent;
-        k.name = TR (fi.p[i].name);
-        k.icon = Icon::forParam (fi.p[i].name);
-        k.setRange (fi.p[i].mn, fi.p[i].mx, fi.p[i].step);
-        k.setDoubleClickReturnValue (true, fi.p[i].def);
-        k.decimals = fi.p[i].step >= 1.f ? 0 : fi.p[i].step >= 0.1f ? 1 : 2;
-        k.suffix = {};
-        k.setValue (e.p[i], juce::dontSendNotification);
-        k.repaint();
+        k.col = col;
+        k.name = TR (d.name);
+        k.icon = Icon::forParam (TR (d.name));
+        k.setRange (d.mn, d.mx, d.step);
+        k.setDoubleClickReturnValue (true, d.def);
+        k.decimals = d.step >= 1.f ? 0 : d.step >= 0.1f ? 1 : 2;
+        k.suffix = d.unit != nullptr ? TR (d.unit) : juce::String();
+    };
+    for (int i = 0; i < 3; ++i)
+    {
+        panel.k[i].setVisible (i < fi.n);
+        if (i < fi.n) setup (panel.k[i], fi.p[i], panel.accent);
     }
-    k1.suffix = e.type == Stutter ? TR (" ×") : e.type == Thick ? juce::String (" st") : juce::String();
-    notes.col = accent;
-    notes.sel = e.div;
-    notes.repaint();
-    repaint();
+    panel.k[3].setVisible (e.fan);
+    setup (panel.k[3], kFanDepth, juce::Colour (fxInfo (Fan).colour));
+    panel.notes.setVisible (e.type == Stutter);
+    panel.notes.col = panel.accent;
+    panel.notes.sel = e.div;
+    panel.fanNotes.setVisible (e.fan);
+    panel.fanNotes.col = juce::Colour (fxInfo (Fan).colour);
+    panel.fanNotes.sel = e.fanDiv;
+    syncValues();
+    panel.relayout();
+    panel.slideIn();
+}
+
+// Dışarıdan değişen değerler (ör. timeline'da Tape Stop uzunluğunu sürüklemek) kartta da görünsün
+void MadenciEditor::syncValues()
+{
+    std::shared_ptr<TrackState> t; Effect e;
+    if (! timeline.getSelected (t, e)) return;
+    for (int i = 0; i < fxInfo (e.type).n; ++i)
+        if (! panel.k[i].isMouseButtonDown()) panel.k[i].setValue (getParam (e, i), juce::dontSendNotification);
+    if (! panel.k[3].isMouseButtonDown()) panel.k[3].setValue (e.fanDepth, juce::dontSendNotification);
+    if (panel.notes.sel != e.div) { panel.notes.sel = e.div; panel.notes.repaint(); }
+    if (panel.fanNotes.sel != e.fanDiv) { panel.fanNotes.sel = e.fanDiv; panel.fanNotes.repaint(); }
 }
 
 void MadenciEditor::timerCallback()
 {
+    syncValues();
+    if (! nameBox.hasKeyboardFocus (true) && nameBox.getText() != proc.state->name) nameBox.setText (proc.state->name, false);   // host track adı geldiyse
+
     const double t = timeline.shownTime();
     const int m = (int) (t / 60.0);
     timeLabel.setText (juce::String (m) + ":" + juce::String::formatted ("%06.3f", t - m * 60.0), juce::dontSendNotification);
@@ -234,15 +337,6 @@ void MadenciEditor::paint (juce::Graphics& g)
     g.setFont (uiFont (14.f, true).withExtraKerningFactor (0.2f));
     g.drawText ("MADENCI", 56, 16, 100, 28, juce::Justification::centredLeft, false);
 
-    // inspector kartı
-    if (! hasSel) return;
-    const auto c = cardR.toFloat();
-    g.setColour (Pal::card);
-    g.fillRoundedRectangle (c, 20.f);
-    g.setColour (juce::Colours::white.withAlpha (0.07f));
-    g.drawRoundedRectangle (c.reduced (0.5f), 20.f, 1.f);
-    g.setColour (accent);
-    g.fillEllipse (c.getX() + 20.f, c.getY() + 26.f, 8.f, 8.f);
 }
 
 void MadenciEditor::resized()
@@ -267,29 +361,8 @@ void MadenciEditor::resized()
     top.removeFromRight (8);
     scanBtn.setBounds (top.removeFromRight (70));
 
-    if (hasSel)
-    {
-        auto bottom = a.removeFromBottom (184);
-        cardR = bottom.reduced (14, 10);
-        auto in = cardR.reduced (22, 12);
-
-        auto row0 = in.removeFromTop (26);
-        row0.removeFromLeft (20);   // renk noktası
-        status.setBounds (row0.removeFromRight (juce::jmin (380, row0.getWidth() / 2)));
-        selLabel.setBounds (row0);
-
-        in.removeFromTop (6);
-        k1.setBounds (in.removeFromLeft (100));
-        in.removeFromLeft (10);
-        k2.setBounds (in.removeFromLeft (100));
-        in.removeFromLeft (28);
-        notes.setBounds (in.removeFromTop (32).translated (0, 22).withTrimmedRight (4));
-    }
-    else
-    {
-        cardR = {};
-        status.setBounds (566, 11, juce::jmax (0, getWidth() - 566 - 16 - 200 - 8 - 118 - 8 - 70 - 8), 34);
-    }
+    status.setBounds (566, 11, juce::jmax (0, getWidth() - 566 - 16 - 200 - 8 - 118 - 8 - 70 - 8), 34);
 
     timeline.setBounds (a);
+    panel.setArea (a);
 }
