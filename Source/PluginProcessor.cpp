@@ -73,6 +73,8 @@ static void loadCache (TrackState& t, const juce::String& id)
 }
 
 static constexpr float kPhoneMakeup = 1.8f;   // Telefon efekti makeup gain (+5 dB): bant daralınca vokal seviyesi düşmesin
+// tanh: expm1 tabanlı (std::tanh'tan ~3x hızlı, fark ~1e-7). ±9'da float olarak zaten ±1
+static inline float fastTanh (float x) { const float t = std::expm1 (2.f * juce::jlimit (-9.f, 9.f, x)); return t / (t + 2.f); }
 static constexpr float kSilence = 0.002f;   // bunun altı "ses yok": waveform'a yazılmaz, çizilmez
 
 MadenciProcessor::BusesProperties MadenciProcessor::makeBuses()
@@ -103,12 +105,13 @@ MadenciProcessor::MadenciProcessor()
         }
         L.fx = L.state->getEffects();
     }
+    for (auto& L : lanes) L->state->wake = &worker;
     worker.startThread();
 }
 
 MadenciProcessor::~MadenciProcessor()
 {
-    for (auto& L : lanes) L->state->alive = false;
+    for (auto& L : lanes) { L->state->wake = nullptr; L->state->alive = false; }
     worker.stopThread (3000);
     for (auto& L : lanes) if (L->state->dirty.load()) saveCache (*L->state);
 }
@@ -188,7 +191,7 @@ void MadenciProcessor::work (juce::Thread& t)
             else if (now - lastPlayMs.load() > 2000)
                 for (auto& L : lanes) if (L->state->dirty.load()) saveCache (*L->state);
         }
-        t.wait (25);
+        t.wait (juce::Time::getMillisecondCounter() - lastPlayMs.load() < 3000 ? 25 : 500);   // idle: efekt/BPM/state değişimi notify() ile uyandırır
     }
 }
 
@@ -215,7 +218,7 @@ void MadenciProcessor::refreshPreps (Lane& L)
         std::shared_ptr<const Prep> p;
         for (const auto& w : *cur) if (w->id == e.id) p = w;
         if ((p == nullptr || ! (p->key == k) || force) && k.n > 0 && st.captured (k.s, k.n))
-            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k) : renderStutter (L, e, k)) { p = n; changed = true; }
+            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k, p) : renderStutter (L, e, k, p)) { if (n != p) changed = true; p = n; }
         if (p != nullptr) next.push_back (p);
         st.setReady (e.id, p != nullptr && p->key == k);
     }
@@ -238,15 +241,24 @@ void MadenciProcessor::refreshPreps (Lane& L)
 
 // Reverse reverb: bölgenin ilk T örneğini ters çevir -> reverb -> tekrar ters çevir.
 // Sonuç bölge başlangıcından önce biter (swell): t0 = start - T, uzunluk 2T. Çalma sırasında gecikmesiz okunur.
-std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lane& L, const Effect& e, const Key& k)
+static juce::uint64 hashSrc (const std::vector<float>& v)   // FNV-1a, kaynak değişmedi mi diye
+{
+    juce::uint64 h = 1469598103934665603ull;
+    for (float f : v) { std::uint32_t u; std::memcpy (&u, &f, 4); h = (h ^ u) * 1099511628211ull; }
+    return h;
+}
+
+std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
     const auto T = k.n;
     const int total = (int) (T * 2);
     std::vector<float> src ((size_t) T);
     if (! L.state->readAudio (k.s, T, src.data())) return nullptr;
+    const auto h = hashSrc (src);
+    if (old != nullptr && old->key == k && old->srcHash == h) return old;   // aynı kaynak + aynı ayar = aynı swell
 
     auto sw = std::make_shared<Prep>();
-    sw->id = e.id; sw->key = k; sw->t0 = k.s - T;
+    sw->id = e.id; sw->key = k; sw->t0 = k.s - T; sw->srcHash = h;
 
     std::vector<float> l ((size_t) total, 0.f);
     for (int i = 0; i < T; ++i) l[(size_t) i] = src[(size_t) (T - 1 - i)];
@@ -272,7 +284,7 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lan
 
 // Stutter: bölgenin ilk 'dilim' kadarı (nota süresi, projenin BPM'inden) vokal girmeden ÖNCE art arda tekrarlanır;
 // son tekrar tam bölge başlangıcında biter ve gerçek vokal girer. Tekrarlar nota ızgarasına oturur (bölge dilimden kısaysa kalan sessizlik = ritmik boşluk).
-std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (Lane& L, const Effect& e, const Key& k)
+std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
     const auto n = k.n;
     const auto slice = (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr);
@@ -280,8 +292,11 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (L
     std::vector<float> src ((size_t) n);
     if (n <= 0 || n > slice || ! L.state->readAudio (k.s, n, src.data())) return nullptr;
 
+    const auto h = hashSrc (src);
+    if (old != nullptr && old->key == k && old->srcHash == h) return old;
+
     auto p = std::make_shared<Prep>();
-    p->id = e.id; p->key = k; p->t0 = k.s - slice * reps;
+    p->id = e.id; p->key = k; p->t0 = k.s - slice * reps; p->srcHash = h;
     std::vector<float> m ((size_t) (slice * reps), 0.f);
     const float fin = (float) juce::jmax (1.0, 0.001 * sr), fout = (float) juce::jmax (1.0, 0.004 * sr);   // vurgu korunur, kesim tıkırtısı olmaz
     for (int r = 0; r < reps; ++r)
@@ -322,7 +337,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             playing = info->getIsPlaying();
             if (auto t = info->getTimeInSamples()) { pos = *t; havePos = true; }
-            if (auto b = info->getBpm()) { bpmHost = std::round (*b * 100.0) / 100.0; for (auto& L : lanes) L->state->hostBpm = bpmHost; }   // 0.01'e yuvarla: float gürültüsü hazırlıkları geçersiz kılmasın
+            if (auto b = info->getBpm()) { const auto nb = std::round (*b * 100.0) / 100.0; if (nb != bpmHost) { bpmHost = nb; for (auto& L : lanes) L->state->hostBpm = nb; worker.notify(); } }   // 0.01'e yuvarla: float gürültüsü hazırlıkları geçersiz kılmasın
         }
     if (! havePos) internalPos += n;
 
@@ -333,6 +348,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     if (! hasExpected || pos != expectedPos)   // seek / loop: yeni oynatma parçası
     {
         resetDsp(); runStart = pos;
+        worker.notify();   // oynatma başladı / seek: idle uykusundan çık, chunk'ları önceden ayır
         for (auto& L : lanes) L->curBucket = -1;
     }
     expectedPos = pos + n;
@@ -342,7 +358,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     const double bpm = effBpm (lanes[0]->state->hostBpm.load());
     const bool calib = lanes[0]->state->calib.load();
 
-    const float edgeN = (float) juce::jmax (1.0, 0.002 * sr);
+    const float edgeN = (float) juce::jmax (1.0, 0.002 * sr), thickWin = (float) (0.05 * sr);
     float* o0 = buffer.getWritePointer (0);
     float* o1 = mainCh > 1 ? buffer.getWritePointer (1) : nullptr;
 
@@ -375,12 +391,25 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     rr = delayReps (e, bpm); sa = a; sn = b - a;
                     a += dd; b += dd * rr;
                 }
-                if (b > pos && a < pos + n) L.live.push_back ({ &e, Mod::make (e, (double) a, (double) (b - a), bpm, sr), a, b, dd, sa, sn, rr });
+                if (b > pos && a < pos + n)
+                {
+                    L.live.push_back ({ &e, Mod::make (e, (double) a, (double) (b - a), bpm, sr), a, b, dd, sa, sn, rr });
+                    if (e.type == Thick) L.live.back().ratio = std::pow (2.f, e.p[0] / 12.f);
+                    if (e.type == Delay)
+                    {
+                        auto& v = L.live.back();
+                        v.s0 = juce::jmax<juce::int64> (juce::jmax<juce::int64> (0, runStart), sa); v.s1 = sa + sn;   // geçerli kaynak örnekleri
+                        for (int k = 1; k <= rr; ++k) v.g[k - 1] = e.p[1] * (float) (rr - k + 1) / (float) rr;
+                    }
+                }
                 continue;
             }
             const auto k = keyOf (e, bpm);
             const auto last = k.s + k.n - 1;
             if (k.n > 0 && last >= pos && last < pos + n) endsHere = true;   // kaynak şimdi çalındı -> blok sonunda yenile
+            const auto span = k.type == ReverseReverb ? k.n : (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;   // prep penceresi: [lo, hi)
+            const auto lo = k.s - span, hi = k.type == ReverseReverb ? k.s + k.n : k.s;
+            if (lo >= pos + n || hi <= pos) continue;   // bu blokta çalmaz: aramaya / Mod::make'e gerek yok
             for (const auto& p : *L.swCur)
                 if (p->id == e.id)
                 {
@@ -390,6 +419,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 }
         }
 
+        juce::int64 bk = 0, bkNext = 0;   // bucket ve bir sonrakinin ilk örneği: tin >= bkNext olunca yeniden hesapla
         const float* i0 = li == 0 ? o0 : buffer.getReadPointer (L.firstCh);
         const float* i1 = li == 0 ? (o1 != nullptr ? o1 : o0) : (L.nCh > 1 ? buffer.getReadPointer (L.firstCh + 1) : i0);
 
@@ -401,7 +431,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (tin >= 0)
             {
                 // waveform: dilim = 1/200 sn, tam bölme (örnek hızından bağımsız, zamanla kayma yok). Sessiz dilimler kaydedilmez.
-                const auto b = tin * TrackState::kPerSec / srI;
+                if (tin >= bkNext) { bk = tin * TrackState::kPerSec / srI; bkNext = ((bk + 1) * srI + TrackState::kPerSec - 1) / TrackState::kPerSec; }
+                const auto b = bk;
                 if (b < TrackState::kBuckets)
                 {
                     if (b != L.curBucket)
@@ -443,8 +474,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 {
                     tAct = true;
                     if (e.id != L.thickId) { L.thickId = e.id; L.ps[0].reset(); L.ps[1].reset(); }
-                    const float ratio = std::pow (2.f, e.p[0] / 12.f);
-                    for (int c = 0; c < 2; ++c) s[c] = L.ps[c].process (in[c], ratio, (float) (0.05 * sr)) * e.p[1];
+                    pitchShift2 (L.ps[0], L.ps[1], in[0], in[1], (1.f - v.ratio) / thickWin, thickWin, s[0], s[1]);
+                    s[0] *= e.p[1]; s[1] *= e.p[1];
                     v.mod.apply (tin, s);
                     add[0] += s[0]; add[1] += s[1];
                     continue;
@@ -455,9 +486,11 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     if (L.ring[0].size() > 0)
                         for (int k = 1; k <= v.reps; ++k)
                         {
-                            const juce::int64 src = tin - (juce::int64) k * v.d, off = src - v.sa;
-                            if (src < 0 || src < runStart || off < 0 || off >= v.sn) continue;
-                            const float g = e.p[1] * (float) (v.reps - k + 1) / (float) v.reps * juce::jmin (1.f, (float) off / edgeN, (float) (v.sn - 1 - off) / edgeN);
+                            const juce::int64 src = tin - (juce::int64) k * v.d;
+                            if (src < v.s0 || src >= v.s1) continue;
+                            const float fo = (float) (src - v.sa), fe = (float) (v.sn - 1 - (src - v.sa));
+                            const float edge = (fo >= edgeN && fe >= edgeN) ? 1.f : juce::jmin (1.f, fo / edgeN, fe / edgeN);   // sadece 2 ms'lik kenarlarda bölme
+                            const float g = v.g[k - 1] * edge;
                             for (int c = 0; c < 2; ++c) d2[c] += L.ring[c][(size_t) (src & L.ringMask)] * g;
                         }
                     if (e.dark)   // KARANLIK SES: yankılar alçak geçiren filtreden geçer
@@ -493,12 +526,13 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 {
                     phAct = true;
                     if (! L.phoneOn) { for (int c = 0; c < 2; ++c) { L.ph[c].reset(); L.pl1[c].reset(); L.pl2[c].reset(); } L.phoneOn = true; }
-                    for (int c = 0; c < 2; ++c) s[c] = std::tanh (L.pl2[c].process (L.pl1[c].process (L.ph[c].process (in[c]))) * kPhoneMakeup) * e.p[0];
+                    for (int c = 0; c < 2; ++c) s[c] = fastTanh (L.pl2[c].process (L.pl1[c].process (L.ph[c].process (in[c]))) * kPhoneMakeup) * e.p[0];
                 }
                 v.mod.apply (tin, s);   // Fan tipinde s = kuru ses, FAN uygulanır
                 // Kuru sesin yerini alır; kenarlarda 2 ms yumuşak geçiş. Ek lane'lerde kuru ses çıkışta yok: sadece efekt eklenir.
                 const float edgeE = e.type == TapeStop ? (float) juce::jmax (1.0, 0.015 * sr) : edgeN;   // tape geri açılınca canlı sese 15 ms'lik geçiş
-                const float w = juce::jmin (1.f, (float) (tin - v.a) / edgeN, (float) (v.b - tin) / edgeE);
+                const float fa = (float) (tin - v.a), fb = (float) (v.b - tin);
+                const float w = (fa >= edgeN && fb >= edgeE) ? 1.f : juce::jmin (1.f, fa / edgeN, fb / edgeE);   // bölme sadece kenarlarda
                 for (int c = 0; c < 2; ++c) add[c] += w * (s[c] - (li == 0 ? in[c] : 0.f));
             }
             if (! tAct) L.thickId = -1;
@@ -686,6 +720,7 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
         restoreId (st, x->getStringAttribute ("trackId"));
         st.setEffects (readFx (*x, ver));
     }
+    worker.notify();
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MadenciProcessor(); }

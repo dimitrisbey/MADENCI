@@ -32,6 +32,31 @@ struct PitchShifter
     }
 };
 
+// Stereo: iki kanal birlikte reset edilir, faz/pencere aynı -> cos/floor bir kez. 2. tap penceresi = 0.5 + 0.5 cos(2π faz) (aynı eğri, cos tekrarı yok)
+inline void pitchShift2 (PitchShifter& a, PitchShifter& b, float x0, float x1, float inc, float win, float& y0, float& y1)
+{
+    const int m = (int) a.buf.size() - 1;
+    a.buf[(size_t) a.w] = x0; b.buf[(size_t) a.w] = x1;
+    a.phase += inc;
+    a.phase -= std::floor (a.phase);
+    const float c = std::cos (juce::MathConstants<float>::twoPi * a.phase);
+    y0 = y1 = 0.f;
+    for (int k = 0; k < 2; ++k)
+    {
+        float ph = a.phase + 0.5f * (float) k;
+        if (ph >= 1.f) ph -= 1.f;
+        const float rp = (float) a.w - ph * win;
+        const int i0 = (int) std::floor (rp);
+        const float fr = rp - (float) i0;
+        const float g = k == 0 ? 0.5f - 0.5f * c : 0.5f + 0.5f * c;
+        const size_t p0 = (size_t) (i0 & m), p1 = (size_t) ((i0 + 1) & m);
+        y0 += (a.buf[p0] + (a.buf[p1] - a.buf[p0]) * fr) * g;
+        y1 += (b.buf[p0] + (b.buf[p1] - b.buf[p0]) * fr) * g;
+    }
+    a.w = (a.w + 1) & m;
+    b.w = a.w; b.phase = a.phase;
+}
+
 struct Biquad   // 2. derece alçak / yüksek geçiren (Butterworth)
 {
     float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f, z1 = 0.f, z2 = 0.f;
@@ -52,6 +77,9 @@ struct Mod
     double a = 0.0, len = 1.0, cyc = 1.0, edge = 0.0;   // cyc: FAN döngüsü (örnek), edge: kenar yumuşatma (döngü oranı)
     bool fan = false, pan = false, lvl = false;
     double fiN = 0.0, foN = 0.0;   // fade-in / fade-out (örnek)
+    double invCyc = 1.0, invEdge = 0.0, invLen = 1.0, invFi = 0.0, invFo = 0.0;   // bölme yerine çarpma
+    bool panCurve = false;         // pan eğrisi yoksa kazanç sabit: make() içinde bir kez hesaplanır
+    float pgl = 1.f, pgr = 1.f;
 
     static Mod make (const Effect& e, double a, double len, double bpm, double sr)
     {
@@ -59,8 +87,12 @@ struct Mod
         m.e = &e; m.a = a; m.len = juce::jmax (1.0, len);
         m.fan = e.fan; m.pan = hasPan (e) || e.panPos != 0.f; m.lvl = hasLvl (e);
         m.fiN = e.fadeIn * sr; m.foN = e.fadeOut * sr;
+        m.panCurve = hasPan (e);
+        m.invFi = m.fiN > 0.0 ? 1.0 / m.fiN : 0.0; m.invFo = m.foN > 0.0 ? 1.0 / m.foN : 0.0; m.invLen = 1.0 / m.len;
+        if (m.pan && ! m.panCurve) panGains (e.pan, 0.0, e.panPos, m.pgl, m.pgr);
         m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
         m.edge = juce::jmin (0.25, 0.002 * sr / m.cyc);
+        m.invCyc = 1.0 / m.cyc; m.invEdge = 1.0 / juce::jmax (1e-9, m.edge);
         return m;
     }
     void apply (juce::int64 t, float* s) const
@@ -69,17 +101,27 @@ struct Mod
         {
             const double x = (double) t - a;
             float g = 1.f;
-            if (fiN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, x / fiN);
-            if (foN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, (len - x) / foN);
+            if (fiN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, x * invFi);
+            if (foN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, (len - x) * invFo);
             s[0] *= g; s[1] *= g;
         }
-        if (fan) { const float g = fanGain (((double) t - a) / cyc, e->fanDepth, edge); s[0] *= g; s[1] *= g; }
-        if (lvl) { const float g = lvlGain (e->lvl, ((double) t - a) / len); s[0] *= g; s[1] *= g; }
-        if (pan) { float gl, gr; panGains (e->pan, ((double) t - a) / len, e->panPos, gl, gr); s[0] *= gl; s[1] *= gr; }
+        if (fan)
+        {
+            const double c = ((double) t - a) * invCyc, ph = c - (c >= 0.0 ? (double) (juce::int64) c : std::floor (c));   // ph = fanGain ile aynı
+            const float open = ph < 0.5 ? (float) juce::jlimit (0.0, 1.0, juce::jmin (ph, 0.5 - ph) * invEdge) : 0.f;
+            const float g = 1.f - e->fanDepth * (1.f - open);
+            s[0] *= g; s[1] *= g;
+        }
+        if (lvl) { const float g = lvlGain (e->lvl, ((double) t - a) * invLen); s[0] *= g; s[1] *= g; }
+        if (pan)
+        {
+            if (! panCurve) { s[0] *= pgl; s[1] *= pgr; }
+            else { float gl, gr; panGains (e->pan, ((double) t - a) * invLen, e->panPos, gl, gr); s[0] *= gl; s[1] *= gr; }
+        }
     }
 };
 
-constexpr int kAux = 8;   // bus desteği: her biri ayrı lane olan ek (sidechain) girişler
+constexpr int kAux = 0;   // bus lane'leri kapalı (çalışmıyordu, instance başına 8 fazladan TrackState + ring ayırıyordu). >0 yapılırsa eski davranış geri gelir
 
 class MadenciProcessor : public juce::AudioProcessor
 {
@@ -127,7 +169,7 @@ private:
         double bpm = 0.0;
         bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm; }
     };
-    struct Prep { int id = -1; Key key; juce::int64 t0 = 0; std::vector<float> d[2]; };
+    struct Prep { int id = -1; Key key; juce::int64 t0 = 0; juce::uint64 srcHash = 0; std::vector<float> d[2]; };
     using PrepSet = std::vector<std::shared_ptr<const Prep>>;
 
     struct Worker : juce::Thread
@@ -137,7 +179,7 @@ private:
         MadenciProcessor& owner;
     };
     struct Play { const Prep* p; float gain; Mod mod; };
-    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
+    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -179,8 +221,8 @@ private:
     void resetDsp();
     void work (juce::Thread&);
     void refreshPreps (Lane&);
-    std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&);
-    std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&);
+    std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
+    std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
 };

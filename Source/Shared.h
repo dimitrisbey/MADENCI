@@ -279,6 +279,7 @@ struct TrackState
     }
     bool isReady (int id) const { for (auto& r : readyIds) if (r.load() == id) return true; return false; }
 
+    std::atomic<juce::Thread*> wake { nullptr };   // sahibi olan processor'ın worker'ı: efekt değişince uyandırılır
     std::atomic<bool> alive { true }, playing { false };
     std::atomic<juce::uint32> blockMs { 0 };   // son process çağrısı: host durunca process çağırmayabilir
     std::atomic<double> playTime { 0.0 };      // son bloğun başlangıç konumu (sn)
@@ -296,8 +297,8 @@ struct TrackState
     void setEffects (std::vector<Effect> v)
     {
         std::shared_ptr<const std::vector<Effect>> p = std::make_shared<std::vector<Effect>> (std::move (v));
-        const juce::SpinLock::ScopedLockType l (lock);
-        effects = p;
+        { const juce::SpinLock::ScopedLockType l (lock); effects = p; }
+        if (auto* w = wake.load()) w->notify();
     }
     bool tryGetEffects (std::shared_ptr<const std::vector<Effect>>& out)   // audio thread
     {
