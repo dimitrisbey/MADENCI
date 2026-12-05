@@ -147,6 +147,28 @@ namespace Icon
         p.addEllipse (.43f, .43f, .14f, .14f);
         return p;
     }
+    inline juce::Path delay()     // küçülen yankı çubukları
+    {
+        juce::Path p; const float h[] = { .80f, .58f, .38f, .20f };
+        for (int i = 0; i < 4; ++i) p.addRoundedRectangle (.12f + .20f * (float) i, .5f - h[i] * .5f, .12f, h[i], .06f);
+        return p;
+    }
+    inline juce::Path phone()     // ahize
+    {
+        juce::Path a; a.startNewSubPath (.18f, .38f); a.quadraticTo (.5f, .86f, .82f, .38f);
+        auto p = stroked (a, .14f);
+        p.addRoundedRectangle (.08f, .16f, .24f, .28f, .07f);
+        p.addRoundedRectangle (.68f, .16f, .24f, .28f, .07f);
+        return p;
+    }
+    inline juce::Path pan()       // sol / sağ oklar
+    {
+        juce::Path p;
+        p.addTriangle (.06f, .50f, .38f, .26f, .38f, .74f);
+        p.addTriangle (.94f, .50f, .62f, .26f, .62f, .74f);
+        p.addEllipse (.44f, .44f, .12f, .12f);
+        return p;
+    }
     inline juce::Path forParam (const juce::String& n)
     {
         if (n.startsWith ("Oda")) return room();
@@ -154,6 +176,7 @@ namespace Icon
         if (n.startsWith ("Pitch")) return pitch();
         if (n.startsWith (TR ("Başlangıç")) || n.startsWith (TR ("Bitiş"))) return clock();
         if (n.startsWith ("Derinlik")) return swell();
+        if (n.startsWith ("Pan")) return pan();
         return speaker();
     }
     inline juce::Path clock()
@@ -165,7 +188,7 @@ namespace Icon
     }
 }
 
-namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : fan(); } }
+namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : fan(); } }
 
 struct IconButton : juce::Button
 {
@@ -323,6 +346,18 @@ struct Knob : juce::Slider
     juce::Path icon;
     juce::Colour col { Pal::accent };
     int decimals = 2;
+    std::function<juce::String (double)> fmt;   // özel değer yazısı (ör. Pan: L 40% / C / R 40%)
+    std::function<void()> onRightClick;         // sağ tık (otomasyon)
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        rightDown = e.mods.isPopupMenu();
+        if (rightDown) { if (onRightClick) onRightClick(); return; }
+        juce::Slider::mouseDown (e);
+    }
+    void mouseDrag (const juce::MouseEvent& e) override { if (! rightDown) juce::Slider::mouseDrag (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! rightDown) juce::Slider::mouseUp (e); rightDown = false; }
+    void mouseDoubleClick (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDoubleClick (e); }
 
     Knob()
     {
@@ -368,9 +403,12 @@ struct Knob : juce::Slider
         auto txt = b.withTop (k.getBottom() + 1.f).toNearestInt();
         g.setColour (Pal::text);
         g.setFont (monoFont (12.f));
-        g.drawText (juce::String (getValue(), decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
+        g.drawText (fmt ? fmt (getValue()) : juce::String (getValue(), decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
         g.setColour (Pal::dim);
         g.setFont (uiFont (11.5f));
         g.drawText (name, txt, juce::Justification::centredTop, false);
     }
+
+private:
+    bool rightDown = false;
 };

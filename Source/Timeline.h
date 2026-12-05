@@ -142,7 +142,7 @@ private:
         if (pair)
         {
             g.setFont (uiFont (10.5f, true));
-            g.drawText (it.label, rc.toNearestInt(), juce::Justification::centred, false);
+            g.drawFittedText (it.label, rc.reduced (5.f).toNearestInt(), juce::Justification::centred, 2, 0.85f);
         }
         else
         {
@@ -302,6 +302,11 @@ public:
     {
         modify (t, id, [] (Effect& f) { f.fan = ! f.fan; });
         select (t, id);   // kontrol paneli yenilensin
+    }
+
+    void toggleDark (const std::shared_ptr<TrackState>& t, int id)
+    {
+        modify (t, id, [] (Effect& f) { f.dark = ! f.dark; });
     }
 
     // Efektin göründüğü yere kaydır (kaynak / tekrar bölgesi dahil)
@@ -729,7 +734,7 @@ private:
         std::shared_ptr<TrackState> t; Effect e;
         if (! getSelected (t, e)) return false;
         r.a = juce::jmax (0.0, e.start - leadSeconds (e, effBpm (t->hostBpm)) - 0.6);
-        r.b = e.start + juce::jmin (e.length, 1.0) + 0.8;
+        r.b = e.start + juce::jmin (e.length, 1.0) + 0.8 + (e.type == Delay ? juce::jmin (4.0, delayReps (e, effBpm (t->hostBpm)) * stutterSlice (e.div, effBpm (t->hostBpm))) : 0.0);
         return true;
     }
 
@@ -900,15 +905,17 @@ private:
         const juce::Colour g1 (0xff8e8e93), g2 (0xff58585d);
         if (id >= 0)
         {
-            bool muted = false, fan = false, isFan = false;
-            for (auto& f : *track->getEffects()) if (f.id == id) { muted = f.muted; fan = f.fan; isFan = f.type == Fan; }
+            bool muted = false, fan = false, isFan = false, isDelay = false, dark = false;
+            for (auto& f : *track->getEffects()) if (f.id == id) { muted = f.muted; fan = f.fan; isFan = f.type == Fan; isDelay = f.type == Delay; dark = f.dark; }
             if (! isFan) it.push_back ({ TR (fan ? "FAN KAPA" : "FAN"), {}, fxC1 (Fan), fxC2 (Fan), 3 });
+            if (isDelay) it.push_back ({ TR (dark ? "KARANLIK KAPA" : "KARANLIK SES"), {}, juce::Colour (0xff6e6ea8), juce::Colour (0xff2b2b4f), 4 });
             it.push_back ({ TR (muted ? "SESİ AÇ" : "SUSTUR"), {}, g1, g2, 1 });
             it.push_back ({ TR ("SİL"), {}, juce::Colour (0xffff6961), juce::Colour (0xffd70015), 2 });
             pop.onPick = [this, track, id] (int r)
             {
                 if (r == 1) toggleMute (track, id);
                 else if (r == 3) toggleFan (track, id);
+                else if (r == 4) toggleDark (track, id);
                 else { select (track, id); deleteSelected(); }
             };
             pop.open (std::move (it), true, p.toFloat());
@@ -1098,6 +1105,19 @@ private:
                     g.fillRoundedRectangle (x1, b.getY(), juce::jmax (2.f, x2 - x1), b.getHeight(), juce::jmin (6.f, rad));
                 }
             }
+            else if (e.type == Delay)   // yankıların çalacağı yerler: bölgenin kopyaları, her biri bir öncekinden küçük
+            {
+                const double dsec = stutterSlice (e.div, bpm);
+                const int reps = delayReps (e, bpm);
+                for (int k = 1; k <= reps; ++k)
+                {
+                    const float gk = (float) (reps - k + 1) / (float) reps;
+                    const float x1 = (float) timeToX (e.start + k * dsec), x2 = (float) timeToX (e.start + e.length + k * dsec);
+                    const float hh = b.getHeight() * (0.3f + 0.7f * gk);
+                    g.setColour (c1.withAlpha ((0.14f + 0.28f * gk) * al));
+                    g.fillRoundedRectangle (x1, b.getCentreY() - hh * 0.5f, juce::jmax (2.f, x2 - x1), hh, juce::jmin (rad, hh * 0.5f));
+                }
+            }
 
             if (sel)   // seçili: dolgu değil halka (altındaki waveform kararmasın)
             {
@@ -1145,7 +1165,10 @@ private:
                 juce::String label = TR (fxInfo (e.type).name);
                 if (e.type == Stutter) label << "  " << noteDef (e.div).name << " ×" << stutterReps (e, bpm);
                 if (e.fan) label << "  " << (e.type == Fan ? "" : "FAN ") << noteDef (e.fanDiv).name;
-                if (hasPan (e)) label << "  PAN";
+                if (e.type == Delay) label << "  " << noteDef (e.div).name << " ×" << delayReps (e, bpm);
+                if (e.dark) label << "  KARANLIK";
+                if (hasPan (e) || e.panPos != 0.f) label << "  PAN";
+                if (hasLvl (e)) label << "  VOL";
                 g.setColour (juce::Colours::white.withAlpha (e.muted ? 0.65f : 0.96f));
                 g.setFont (uiFont (11.5f, true));
                 g.drawText (label, b.reduced (11.f, 0.f).withHeight (juce::jmin (24.f, b.getHeight())).toNearestInt(), juce::Justification::centredLeft, true);

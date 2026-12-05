@@ -48,18 +48,15 @@ class FxPanel : public juce::Component, private juce::Timer
 public:
     juce::Colour accent { Pal::faint };
     juce::Label title;
-    Knob k[4];                       // 0..2 efektin kendi kontrolleri, 3 FAN derinliği
+    Knob k[5];                       // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan
     ChipBar notes, fanNotes;         // Stutter hızı / FAN hızı
-    juce::TextButton panBtn;
 
     FxPanel()
     {
         title.setFont (uiFont (15.f, true));
-        for (auto* c : std::initializer_list<juce::Component*> { &title, &notes, &fanNotes, &panBtn })
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &notes, &fanNotes })
             addAndMakeVisible (c);
         for (auto& kn : k) addChildComponent (kn);
-        panBtn.setButtonText ("PANBOIII");
-        panBtn.getProperties().set ("primary", true);
         setVisible (false);
     }
 
@@ -73,7 +70,7 @@ public:
     void slideOut() { go (false); }
 
     // içerik değişince (bölümler açılıp kapanınca) boyut / yerleşim yenilenir
-    void relayout() { place(); resized(); repaint(); }
+    void relayout() { if (isVisible() && open && ! isTimerRunning()) curX = restX(); place(); resized(); repaint(); }
 
     void paint (juce::Graphics& g) override
     {
@@ -95,25 +92,24 @@ public:
         title.setBounds (row0);
         in.removeFromTop (6);
         auto kr = in.removeFromTop (112);
-        for (auto& kn : k) if (kn.isVisible()) { kn.setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }
+        for (int i : { 0, 1, 2, 4, 3 }) if (k[i].isVisible()) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }   // Seviye'nin yanında Pan
         if (notes.isVisible())    notes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
         if (fanNotes.isVisible()) fanNotes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
-        in.removeFromTop (6);
-        panBtn.setBounds (in.removeFromTop (32));
     }
 
 private:
-    static constexpr int kW = 400, kPad = 18, kMargin = 14;
+    static constexpr int kPad = 18, kMargin = 14;
     juce::Rectangle<int> area;
     bool open = false;
     float curX = 0.f, fromX = 0.f;
     double t0 = 0.0;
 
     static double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
-    int wantedH() const { return 14 + 24 + 6 + 112 + (notes.isVisible() ? 36 : 0) + (fanNotes.isVisible() ? 36 : 0) + 6 + 32 + 14; }
-    float restX() const { return (float) (area.getRight() - kW - kMargin); }
+    int wantedW() const { int n = 0; for (auto& kn : k) if (kn.isVisible()) ++n; return juce::jmax (400, 2 * kPad + n * 94 - 10); }
+    int wantedH() const { return 14 + 24 + 6 + 112 + (notes.isVisible() ? 36 : 0) + (fanNotes.isVisible() ? 36 : 0) + 14; }
+    float restX() const { return (float) (area.getRight() - wantedW() - kMargin); }
     float offX() const { return (float) area.getRight() + 12.f; }
-    void place() { const int h = wantedH(); setBounds ((int) std::lround (curX), area.getBottom() - h - kMargin, kW, h); }
+    void place() { const int h = wantedH(); setBounds ((int) std::lround (curX), area.getBottom() - h - kMargin, wantedW(), h); }
 
     void go (bool in)
     {
@@ -168,7 +164,7 @@ private:
     void syncValues();
     void applyParam (int idx, float v);
     void showToast (const juce::String&);
-    void openPan();
+    void openAuto (bool pan, juce::Component& src);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciEditor)
 };

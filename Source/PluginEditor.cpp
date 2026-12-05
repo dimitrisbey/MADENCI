@@ -1,30 +1,33 @@
 #include "PluginEditor.h"
 #include <BinaryData.h>
 
-// PANBOIII: efekt sesinin başından sonuna pan eğrisi. Fareyle çiz, çift tık = sıfırla (merkez). Yukarı = sağ, aşağı = sol.
-struct PanEditor : juce::Component
+// Otomasyon: efekt sesinin başından sonuna 64 noktalı eğri (pan ya da seviye). Fareyle çiz, çift tık = sıfırla.
+// Pan: yukarı = sol, aşağı = sağ. Seviye: yukarı = yüksek, aşağı = sessiz, orta çizgi = ayarlı seviye.
+struct AutoEditor : juce::Component
 {
     std::shared_ptr<TrackState> st;
     int id;
+    bool isPan;
     juce::Colour col;
     float v[kPanN] = {};
     int last = -1;
 
-    PanEditor (std::shared_ptr<TrackState> s, const Effect& e) : st (std::move (s)), id (e.id), col (fxInfo (e.type).colour)
+    AutoEditor (std::shared_ptr<TrackState> s, const Effect& e, bool pan) : st (std::move (s)), id (e.id), isPan (pan), col (fxInfo (e.type).colour)
     {
-        std::copy (std::begin (e.pan), std::end (e.pan), v);
+        std::copy (pan ? std::begin (e.pan) : std::begin (e.lvl), pan ? std::end (e.pan) : std::end (e.lvl), v);
         setSize (360, 200);
     }
 
+    float sgn() const { return isPan ? -1.f : 1.f; }   // pan'da yukarı = sol (-1)
     juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedTop (34.f).reduced (16.f, 12.f); }
-    float yOf (float val) const { const auto r = plot(); return r.getCentreY() - val * r.getHeight() * 0.5f; }
+    float yOf (float val) const { const auto r = plot(); return r.getCentreY() - sgn() * val * r.getHeight() * 0.5f; }
 
     void paint (juce::Graphics& g) override
     {
         const auto r = plot();
         g.setColour (Pal::text);
         g.setFont (uiFont (14.f, true).withExtraKerningFactor (0.12f));
-        g.drawText ("PANBOIII", 16, 8, 140, 22, juce::Justification::centredLeft, false);
+        g.drawText (isPan ? juce::String ("PAN") : TR ("SEVİYE"), 16, 8, 140, 22, juce::Justification::centredLeft, false);
         g.setColour (Pal::dim);
         g.setFont (uiFont (11.f));
         g.drawText (TR ("Çiz · çift tık = sıfırla"), getLocalBounds().withTrimmedRight (16).withHeight (30), juce::Justification::centredRight, false);
@@ -35,8 +38,8 @@ struct PanEditor : juce::Component
         g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
         g.setColour (Pal::dim);
         g.setFont (uiFont (10.f, true));
-        g.drawText (TR ("SAĞ"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::topLeft, false);
-        g.drawText (TR ("SOL"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::bottomLeft, false);
+        g.drawText (isPan ? TR ("SOL") : TR ("YÜKSEK"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::topLeft, false);
+        g.drawText (isPan ? TR ("SAĞ") : TR ("SESSİZ"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::bottomLeft, false);
 
         juce::Path line, fill;
         for (int i = 0; i < kPanN; ++i)
@@ -61,7 +64,7 @@ struct PanEditor : juce::Component
     {
         const auto r = plot();
         const int i = juce::jlimit (0, kPanN - 1, juce::roundToInt ((p.x - r.getX()) / r.getWidth() * (float) (kPanN - 1)));
-        float val = juce::jlimit (-1.f, 1.f, (r.getCentreY() - p.y) / (r.getHeight() * 0.5f));
+        float val = juce::jlimit (-1.f, 1.f, sgn() * (r.getCentreY() - p.y) / (r.getHeight() * 0.5f));
         if (std::abs (val) < 0.05f) val = 0.f;   // merkeze yapış
         const int from = last < 0 ? i : last;     // hızlı sürüklemede boşluk kalmasın: son noktadan doğrusal doldur
         const float v0 = last < 0 ? val : v[from];
@@ -73,7 +76,7 @@ struct PanEditor : juce::Component
 
     void push()
     {
-        editEffect (st, id, [this] (Effect& f) { std::copy (std::begin (v), std::end (v), f.pan); });
+        editEffect (st, id, [this] (Effect& f) { std::copy (std::begin (v), std::end (v), isPan ? f.pan : f.lvl); });
         repaint();
     }
 };
@@ -133,7 +136,17 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
         std::shared_ptr<TrackState> t; Effect e;
         if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [d] (Effect& f) { f.fanDiv = d; });
     };
-    panel.panBtn.onClick = [this] { openPan(); };
+    panel.k[4].onValueChange = [this]
+    {
+        std::shared_ptr<TrackState> t; Effect e;
+        const float v = (float) panel.k[4].getValue() * 0.01f;
+        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [v] (Effect& f) { f.panPos = v; });
+    };
+    panel.k[4].fmt = [] (double v)
+    {
+        const int a = juce::roundToInt (std::abs (v));
+        return a == 0 ? juce::String ("C") : juce::String (v < 0 ? "L " : "R ") + juce::String (a) + "%";
+    };
 
     for (auto* l : { &status, &timeLabel }) addAndMakeVisible (l);
     status.setJustificationType (juce::Justification::centredRight);
@@ -158,11 +171,11 @@ void MadenciEditor::showToast (const juce::String& m)
     toastUntil = juce::Time::getMillisecondCounter() + 6000;
 }
 
-void MadenciEditor::openPan()
+void MadenciEditor::openAuto (bool pan, juce::Component& src)
 {
     std::shared_ptr<TrackState> t; Effect e;
     if (timeline.getSelected (t, e))
-        juce::CallOutBox::launchAsynchronously (std::make_unique<PanEditor> (t, e), panel.panBtn.getScreenBounds(), nullptr);
+        juce::CallOutBox::launchAsynchronously (std::make_unique<AutoEditor> (t, e, pan), src.getScreenBounds(), nullptr);
 }
 
 void MadenciEditor::applyParam (int idx, float v)
@@ -198,7 +211,17 @@ void MadenciEditor::refreshPanel()
     }
     panel.k[3].setVisible (e.fan);
     setup (panel.k[3], kFanDepth, juce::Colour (fxInfo (Fan).colour));
-    panel.notes.setVisible (e.type == Stutter);
+    {
+        static const ParamDef panDef { "Pan", -100.f, 100.f, 0.f, 1.f };
+        panel.k[4].setVisible (true);
+        setup (panel.k[4], panDef, panel.accent);
+        for (auto& kn : panel.k) kn.onRightClick = nullptr;
+        const int li = fi.n - 1;   // Seviye her efektin son kontrolü
+        panel.k[li].onRightClick = [this, li] { openAuto (false, panel.k[li]); };
+        panel.k[4].onRightClick = [this] { openAuto (true, panel.k[4]); };
+    }
+    panel.notes.setVisible (e.type == Stutter || e.type == Delay);
+    panel.notes.label = e.type == Delay ? TR ("SÜRE") : juce::String ("HIZ");
     panel.notes.col = panel.accent;
     panel.notes.sel = e.div;
     panel.fanNotes.setVisible (e.fan);
@@ -217,6 +240,7 @@ void MadenciEditor::syncValues()
     for (int i = 0; i < fxInfo (e.type).n; ++i)
         if (! panel.k[i].isMouseButtonDown()) panel.k[i].setValue (getParam (e, i), juce::dontSendNotification);
     if (! panel.k[3].isMouseButtonDown()) panel.k[3].setValue (e.fanDepth, juce::dontSendNotification);
+    if (! panel.k[4].isMouseButtonDown()) panel.k[4].setValue (e.panPos * 100.f, juce::dontSendNotification);
     if (panel.notes.sel != e.div) { panel.notes.sel = e.div; panel.notes.repaint(); }
     if (panel.fanNotes.sel != e.fanDiv) { panel.fanNotes.sel = e.fanDiv; panel.fanNotes.repaint(); }
 }

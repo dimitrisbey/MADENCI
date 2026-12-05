@@ -32,19 +32,32 @@ struct PitchShifter
     }
 };
 
-// Efektin kendi sesine uygulanan FAN (kesik kesik tremolo) ve PAN otomasyonu. a / len: sesin başlangıcı / uzunluğu (örnek)
+struct Biquad   // 2. derece alçak / yüksek geçiren (Butterworth)
+{
+    float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f, z1 = 0.f, z2 = 0.f;
+    void reset() { z1 = z2 = 0.f; }
+    void set (bool hp, double fc, double sr)
+    {
+        const double w = juce::MathConstants<double>::twoPi * fc / sr, c = std::cos (w), al = std::sin (w) / (2.0 * 0.7071), a0 = 1.0 + al;
+        const double n0 = hp ? (1.0 + c) * 0.5 : (1.0 - c) * 0.5, n1 = hp ? -(1.0 + c) : 1.0 - c;
+        b0 = (float) (n0 / a0); b1 = (float) (n1 / a0); b2 = b0; a1 = (float) (-2.0 * c / a0); a2 = (float) ((1.0 - al) / a0);
+    }
+    float process (float x) { const float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+
+// Efektin kendi sesine uygulanan FAN (kesik kesik tremolo), SEVİYE ve PAN otomasyonu. a / len: sesin başlangıcı / uzunluğu (örnek)
 struct Mod
 {
     const Effect* e = nullptr;
     double a = 0.0, len = 1.0, cyc = 1.0, edge = 0.0;   // cyc: FAN döngüsü (örnek), edge: kenar yumuşatma (döngü oranı)
-    bool fan = false, pan = false;
+    bool fan = false, pan = false, lvl = false;
     double fiN = 0.0, foN = 0.0;   // fade-in / fade-out (örnek)
 
     static Mod make (const Effect& e, double a, double len, double bpm, double sr)
     {
         Mod m;
         m.e = &e; m.a = a; m.len = juce::jmax (1.0, len);
-        m.fan = e.fan; m.pan = hasPan (e);
+        m.fan = e.fan; m.pan = hasPan (e) || e.panPos != 0.f; m.lvl = hasLvl (e);
         m.fiN = e.fadeIn * sr; m.foN = e.fadeOut * sr;
         m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
         m.edge = juce::jmin (0.25, 0.002 * sr / m.cyc);
@@ -61,7 +74,8 @@ struct Mod
             s[0] *= g; s[1] *= g;
         }
         if (fan) { const float g = fanGain (((double) t - a) / cyc, e->fanDepth, edge); s[0] *= g; s[1] *= g; }
-        if (pan) { float gl, gr; panGains (e->pan, ((double) t - a) / len, gl, gr); s[0] *= gl; s[1] *= gr; }
+        if (lvl) { const float g = lvlGain (e->lvl, ((double) t - a) / len); s[0] *= g; s[1] *= g; }
+        if (pan) { float gl, gr; panGains (e->pan, ((double) t - a) / len, e->panPos, gl, gr); s[0] *= gl; s[1] *= gr; }
     }
 };
 
@@ -123,7 +137,7 @@ private:
         MadenciProcessor& owner;
     };
     struct Play { const Prep* p; float gain; Mod mod; };
-    struct Live { const Effect* e; Mod mod; juce::int64 a, b; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan (a..b örnek aralığı)
+    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -137,6 +151,8 @@ private:
         std::vector<Live> live;
         std::vector<float> ring[2];   // Tape Stop: giriş geçmişi (mutlak örnek konumuyla indekslenir)
         juce::int64 ringMask = 0;
+        Biquad ph[2], pl1[2], pl2[2], dk1[2], dk2[2];   // Telefon bandı (yüksek + 2x alçak geçiren), Delay karanlık ses (2x alçak geçiren)
+        bool phoneOn = false, darkOn = false;
         juce::SpinLock swLock;
         std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;
         std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin

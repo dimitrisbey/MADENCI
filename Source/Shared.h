@@ -11,7 +11,7 @@
 
 #define TR(s) juce::String::fromUTF8 (s)
 
-enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, NumFx = 5 };
+enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, Delay = 5, Phone = 6, NumFx = 7 };
 
 struct ParamDef { const char* name; float mn, mx, def, step; const char* unit = nullptr; };
 struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[3]; int n; double defLen, maxLen; };   // n: efektin kendi kontrol sayısı
@@ -22,10 +22,14 @@ inline const FxInfo& fxInfo (int t)
         { "Reverse Reverb", 0xffbf5af2, { { "Oda", 0.1f, 1.0f, 0.7f, 0.01f },        { "Seviye", 0.0f, 1.5f, 0.8f, 0.01f } }, 2, 0.6, 0.9 },
         { "Stutter",        0xffff9f0a, { { "Tekrar", 1.f, 16.f, 4.f, 1.f, " ×" },   { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 0.35, 3.0 },
         { "Kalın Ses",      0xff30d158, { { "Pitch (st)", -12.f, 0.f, -5.f, 0.1f, " st" }, { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 2, 1.0, 600.0 },
-        // Tape Stop: kontrol 1 ("Bitiş") efektin uzunluğudur (ms), p[1] kullanılmaz; Seviye p[2]'de
-        { "Tape Stop",      0xffff375f, { { "Başlangıç", 0.f, 2000.f, 0.f, 1.f, " ms" }, { "Bitiş", 50.f, 3000.f, 400.f, 10.f, " ms" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 0.4, 3.0 },
-        // Fan: kendi kontrolü yok, FAN (hız + derinlik) her efektte ortak
-        { "Fan",            0xff5e5ce6, {}, 0, 1.0, 600.0 }
+        // Tape Stop: "Bitiş" = tape'in geri açılma süresi (ms); efektin uzunluğu timeline'dan ayarlanır; Seviye p[2]'de
+        { "Tape Stop",      0xffff375f, { { "Başlangıç", 0.f, 2000.f, 0.f, 1.f, " ms" }, { "Bitiş", 20.f, 1500.f, 250.f, 10.f, " ms" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 0.9, 3.0 },
+        // Fan: kendi kontrolü sadece Seviye; FAN (hız + derinlik) her efektte ortak
+        { "Fan",            0xff5e5ce6, { { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 1, 1.0, 600.0 },
+        // Delay: nota aralığıyla (div) tekrar eden yankılar; Tekrar = yankı sayısı
+        { "Delay",          0xff0a84ff, { { "Tekrar", 1.f, 8.f, 3.f, 1.f, " ×" }, { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 2, 0.4, 3.0 },
+        // Telefon: 350 Hz - 3.3 kHz bant, otomatik makeup gain
+        { "Telefon",        0xffffd60a, { { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 1, 1.0, 600.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
 }
@@ -52,15 +56,18 @@ struct Effect
     bool fan = false;                   // FAN: efektin sesine kesik kesik tremolo (Fan tipinde hep açık)
     int fanDiv = 3;                     // FAN hızı: noteDef() indeksi
     float fanDepth = 1.f;               // 0 = etkisiz, 1 = tam kesik
+    float panPos = 0.f;                 // sabit pan (-1 sol .. +1 sağ): Pan knob'u
+    float lvl[kPanN] = {};              // seviye otomasyonu (hepsi 0 = değişiklik yok), bkz. lvlGain
+    bool dark = false;                  // Delay: KARANLIK SES (yankılar alçak geçiren filtreden geçer)
     float pan[kPanN] = {};              // hepsi 0 = pan yok
     double fadeIn = 0.0, fadeOut = 0.0; // saniye: efektin sesi başında / sonunda kuru sese doğrusal geçiş
 };
 
 inline bool hasPan (const Effect& e) { for (float v : e.pan) if (v != 0.f) return true; return false; }
+inline bool hasLvl (const Effect& e) { for (float v : e.lvl) if (v != 0.f) return true; return false; }
 
-// Kontrol i'nin değeri / yazımı: Tape Stop'ta 1. kontrol efektin uzunluğudur (ms)
-inline float getParam (const Effect& e, int i) { return e.type == TapeStop && i == 1 ? (float) (e.length * 1000.0) : e.p[i]; }
-inline void setParam (Effect& e, int i, float v) { if (e.type == TapeStop && i == 1) e.length = v * 0.001; else e.p[i] = v; }
+inline float getParam (const Effect& e, int i) { return e.p[i]; }
+inline void setParam (Effect& e, int i, float v) { e.p[i] = v; }
 
 inline const ParamDef kFanDepth { "Derinlik", 0.f, 1.f, 1.f, 0.01f };
 
@@ -72,12 +79,19 @@ inline float fanGain (double cycles, float depth, double edge)
     return 1.f - depth * (1.f - (float) open);
 }
 
-// Sabit güçlü pan, orta = 1.0. x: 0..1 (efekt sesi boyunca)
-inline void panGains (const float* pn, double x, float& gl, float& gr)
+inline float curveAt (const float* c, double x)   // 64 noktalı eğri, doğrusal ara değer. x: 0..1
 {
     const double f = juce::jlimit (0.0, 1.0, x) * (kPanN - 1);
     const int i = juce::jmin (kPanN - 2, (int) f);
-    const float v = juce::jlimit (-1.f, 1.f, pn[i] + (pn[i + 1] - pn[i]) * (float) (f - i));
+    return juce::jlimit (-1.f, 1.f, c[i] + (c[i + 1] - c[i]) * (float) (f - i));
+}
+// Seviye eğrisi: 0 = ayarlı seviye, -1 = sessiz, +1 = x1.5
+inline float lvlGain (const float* c, double x) { const float v = curveAt (c, x); return v < 0.f ? 1.f + v : 1.f + 0.5f * v; }
+
+// Sabit güçlü pan, orta = 1.0. x: 0..1 (efekt sesi boyunca), off: Pan knob'unun sabit kayması
+inline void panGains (const float* pn, double x, float off, float& gl, float& gr)
+{
+    const float v = juce::jlimit (-1.f, 1.f, curveAt (pn, x) + off);
     const float th = (v + 1.f) * juce::MathConstants<float>::pi * 0.25f;
     gl = juce::MathConstants<float>::sqrt2 * std::cos (th);
     gr = juce::MathConstants<float>::sqrt2 * std::sin (th);
@@ -90,6 +104,12 @@ inline double stutterSlice (int div, double bpm) { return 60.0 / bpm * noteDef (
 inline int stutterReps (const Effect& e, double bpm)
 {
     return juce::jlimit (1, juce::jmax (1, (int) (8.0 / stutterSlice (e.div, bpm))), juce::roundToInt (e.p[0]));
+}
+
+// Delay: yankı sayısı (son yankı en çok 7 sn geride: giriş geçmişi halka tamponu 8 sn)
+inline int delayReps (const Effect& e, double bpm)
+{
+    return juce::jlimit (1, juce::jmax (1, (int) (7.0 / stutterSlice (e.div, bpm))), juce::roundToInt (e.p[0]));
 }
 
 // Efektin dayandığı kaynak ses aralığı (saniye cinsinden uzunluk): bu aralık duyulmuş (önbellekte) olmalı
@@ -150,6 +170,7 @@ inline Effect makeEffect (int type, double start)
     for (int i = 0; i < 3; ++i) e.p[i] = fi.p[i].def;
     e.length = fi.defLen;
     e.fan = type == Fan;
+    if (type == Delay) e.div = 1;
     return e;
 }
 
