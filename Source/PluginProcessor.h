@@ -67,7 +67,37 @@ struct Biquad   // 2. derece alçak / yüksek geçiren (Butterworth)
         const double n0 = hp ? (1.0 + c) * 0.5 : (1.0 - c) * 0.5, n1 = hp ? -(1.0 + c) : 1.0 - c;
         b0 = (float) (n0 / a0); b1 = (float) (n1 / a0); b2 = b0; a1 = (float) (-2.0 * c / a0); a2 = (float) ((1.0 - al) / a0);
     }
+    void setPeak (double fc, double q, double gainDb, double sr)   // RBJ peaking EQ
+    {
+        const double A = std::pow (10.0, gainDb / 40.0), w = juce::MathConstants<double>::twoPi * fc / sr, c = std::cos (w), al = std::sin (w) / (2.0 * q), a0 = 1.0 + al / A;
+        b0 = (float) ((1.0 + al * A) / a0); b1 = (float) (-2.0 * c / a0); b2 = (float) ((1.0 - al * A) / a0); a1 = b1; a2 = (float) ((1.0 - al / A) / a0);
+    }
     float process (float x) { const float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+
+// Telefon: 4. derece 320 Hz yüksek geçiren, 1.4 kHz ahize "honk" tepesi, 4. derece 3.3 kHz alçak geçiren, karbon mikrofon tarzı asimetrik satürasyon,
+// 8 kHz örnekleme (dijital hat) ve son bir alçak geçiren. Kanal başına bir zincir.
+struct PhoneChain
+{
+    Biquad hp1, hp2, pk, lp1, lp2, post;
+    float hold = 0.f, hph = 0.f, step = 1.f;
+    void prepare (double sr)
+    {
+        hp1.set (true, 320.0, sr); hp2.set (true, 320.0, sr); pk.setPeak (1400.0, 0.9, 5.0, sr);
+        lp1.set (false, 3300.0, sr); lp2.set (false, 3300.0, sr); post.set (false, 3600.0, sr);
+        step = (float) juce::jmin (1.0, 8000.0 / sr);
+    }
+    void reset() { hp1.reset(); hp2.reset(); pk.reset(); lp1.reset(); lp2.reset(); post.reset(); hold = hph = 0.f; }
+    float process (float x)
+    {
+        float y = lp2.process (lp1.process (pk.process (hp2.process (hp1.process (x)))));
+        constexpr float drive = 2.6f, bias = 0.18f;
+        static const float tb = std::tanh (bias);
+        y = std::tanh (drive * y + bias) - tb;   // bias: çift harmonik (mikrofon karakteri)
+        hph += step;
+        if (hph >= 1.f) { hph -= 1.f; hold = y; }               // 8 kHz tut-bırak
+        return post.process (hold) * 0.95f;
+    }
 };
 
 // Efektin kendi sesine uygulanan FAN (kesik kesik tremolo), SEVİYE ve PAN otomasyonu. a / len: sesin başlangıcı / uzunluğu (örnek)
@@ -80,6 +110,8 @@ struct Mod
     double invCyc = 1.0, invEdge = 0.0, invLen = 1.0, invFi = 0.0, invFo = 0.0;   // bölme yerine çarpma
     bool panCurve = false;         // pan eğrisi yoksa kazanç sabit: make() içinde bir kez hesaplanır
     float pgl = 1.f, pgr = 1.f;
+    float wetBase = 1.f, fanComp = 1.f;   // DRY/WET, FAN otomatik kazancı
+    bool wetCurve = false;
 
     static Mod make (const Effect& e, double a, double len, double bpm, double sr)
     {
@@ -91,10 +123,13 @@ struct Mod
         m.invFi = m.fiN > 0.0 ? 1.0 / m.fiN : 0.0; m.invFo = m.foN > 0.0 ? 1.0 / m.foN : 0.0; m.invLen = 1.0 / m.len;
         if (m.pan && ! m.panCurve) panGains (e.pan, 0.0, e.panPos, m.pgl, m.pgr);
         m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
-        m.edge = juce::jmin (0.25, 0.002 * sr / m.cyc);
+        m.edge = juce::jlimit (1e-6, 0.5, juce::jmax (0.001, (double) e.fanSmooth * 0.001) * sr / m.cyc);   // Yumuşat (ms), en az 1 ms (tıkırtı olmasın), en çok yarım döngü
+        m.wetBase = e.wet; m.wetCurve = hasWet (e);
+        m.fanComp = e.fan ? fanAutoGain (e.fanDepth, m.edge) : 1.f;
         m.invCyc = 1.0 / m.cyc; m.invEdge = 1.0 / juce::jmax (1e-9, m.edge);
         return m;
     }
+    float wet (juce::int64 t) const { return wetCurve ? wetGain (e->wc, wetBase, ((double) t - a) * invLen) : wetBase; }
     void apply (juce::int64 t, float* s) const
     {
         if (fiN > 0.0 || foN > 0.0)
@@ -108,8 +143,8 @@ struct Mod
         if (fan)
         {
             const double c = ((double) t - a) * invCyc, ph = c - (c >= 0.0 ? (double) (juce::int64) c : std::floor (c));   // ph = fanGain ile aynı
-            const float open = ph < 0.5 ? (float) juce::jlimit (0.0, 1.0, juce::jmin (ph, 0.5 - ph) * invEdge) : 0.f;
-            const float g = 1.f - e->fanDepth * (1.f - open);
+            const float open = ph < 0.5 ? (float) juce::jmin (1.0, ph * invEdge) : (float) juce::jmax (0.0, 1.0 - (ph - 0.5) * invEdge);   // fanGain ile aynı
+            const float g = (1.f - e->fanDepth * (1.f - open)) * fanComp;   // otomatik kazanç: ortalama seviye korunur
             s[0] *= g; s[1] *= g;
         }
         if (lvl) { const float g = lvlGain (e->lvl, ((double) t - a) * invLen); s[0] *= g; s[1] *= g; }
@@ -179,7 +214,7 @@ private:
         MadenciProcessor& owner;
     };
     struct Play { const Prep* p; float gain; Mod mod; };
-    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
+    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -193,7 +228,8 @@ private:
         std::vector<Live> live;
         std::vector<float> ring[2];   // Tape Stop: giriş geçmişi (mutlak örnek konumuyla indekslenir)
         juce::int64 ringMask = 0;
-        Biquad ph[2], pl1[2], pl2[2], dk1[2], dk2[2];   // Telefon bandı (yüksek + 2x alçak geçiren), Delay karanlık ses (2x alçak geçiren)
+        PhoneChain phn[2];
+        Biquad dk1[2], dk2[2];   // Delay karanlık ses (2x alçak geçiren)
         bool phoneOn = false, darkOn = false;
         juce::SpinLock swLock;
         std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;

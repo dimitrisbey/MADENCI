@@ -36,11 +36,11 @@ inline const FxInfo& fxInfo (int t)
 
 // Stutter hızı: nota değeri, çeyrek nota cinsinden (1/6, 1/12, 1/24 üçlemelerdir)
 struct NoteDef { const char* name; double beats; };
-constexpr int kNumNotes = 8;
+constexpr int kNumNotes = 10, kNumBasicNotes = 8;   // Stutter / Delay ilk 8'ini kullanır, FAN hepsini (1/64, 1/128 dahil)
 inline const NoteDef& noteDef (int i)
 {
     static const NoteDef n[kNumNotes] = { { "1/2", 2.0 }, { "1/4", 1.0 }, { "1/6", 2.0 / 3 }, { "1/8", 0.5 },
-                                          { "1/12", 1.0 / 3 }, { "1/16", 0.25 }, { "1/24", 1.0 / 6 }, { "1/32", 0.125 } };
+                                          { "1/12", 1.0 / 3 }, { "1/16", 0.25 }, { "1/24", 1.0 / 6 }, { "1/32", 0.125 }, { "1/64", 0.0625 }, { "1/128", 0.03125 } };
     return n[juce::jlimit (0, kNumNotes - 1, i)];
 }
 
@@ -61,22 +61,41 @@ struct Effect
     bool dark = false;                  // Delay: KARANLIK SES (yankılar alçak geçiren filtreden geçer)
     float pan[kPanN] = {};              // hepsi 0 = pan yok
     double fadeIn = 0.0, fadeOut = 0.0; // saniye: efektin sesi başında / sonunda kuru sese doğrusal geçiş
+    float wet = 1.f;                    // DRY/WET (0 = sadece kuru, 1 = tam efekt)
+    float wc[kPanN] = {};               // DRY/WET otomasyonu (0 = knob değeri, -1 = kuru, +1 = tam efekt), bkz. wetGain
+    bool pingPong = false;              // Delay: yankılar sırayla sol / sağdan gelir
+    int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate
+    float fanSmooth = 2.f;              // FAN geçiş süresi (ms): açık <-> kapalı yumuşatma
 };
 
 inline bool hasPan (const Effect& e) { for (float v : e.pan) if (v != 0.f) return true; return false; }
+inline bool hasWet (const Effect& e) { for (float v : e.wc) if (v != 0.f) return true; return false; }
 inline bool hasLvl (const Effect& e) { for (float v : e.lvl) if (v != 0.f) return true; return false; }
 
 inline float getParam (const Effect& e, int i) { return e.p[i]; }
 inline void setParam (Effect& e, int i, float v) { e.p[i] = v; }
 
 inline const ParamDef kFanDepth { "Derinlik", 0.f, 1.f, 1.f, 0.01f };
+inline const ParamDef kFanSmooth { "Yumuşat", 0.f, 300.f, 2.f, 1.f, " ms" };
+inline const ParamDef kDryWet { "Dry/Wet", 0.f, 100.f, 100.f, 1.f, "%" };
+inline const ParamDef kRevMode { "Mod", 0.f, 3.f, 0.f, 1.f };
+inline const ParamDef kPingPong { "Ping Pong", 0.f, 1.f, 0.f, 1.f };
+inline const char* const kRevModeNames[4] = { "CHAMBER", "HALL", "ROOM", "PLATE" };
 
-// FAN kazancı: cycles = döngü sayısı (1 döngü = bir nota süresi), yarısı açık yarısı kapalı; kenarlar 'edge' (döngü oranı) kadar yumuşatılır
+// FAN kazancı: cycles = döngü sayısı (1 döngü = bir nota süresi). Yarım döngü açık, yarısı kapalı; geçişler 'edge' (döngü oranı, en çok 0.5) kadar sürer:
+// ph 0..edge yükselir, 0.5..0.5+edge alçalır. Açık alan hep 0.5 döngü. Mod::apply ile aynı şekil.
 inline float fanGain (double cycles, float depth, double edge)
 {
-    const double ph = cycles - std::floor (cycles);
-    const double open = ph < 0.5 ? juce::jlimit (0.0, 1.0, juce::jmin (ph, 0.5 - ph) / juce::jmax (1e-9, edge)) : 0.0;
+    const double ph = cycles - std::floor (cycles), e = juce::jmax (1e-9, edge);
+    const double open = ph < 0.5 ? juce::jmin (1.0, ph / e) : juce::jmax (0.0, 1.0 - (ph - 0.5) / e);
     return 1.f - depth * (1.f - (float) open);
+}
+
+// FAN otomatik kazanç: kapalı yarım döngü ortalama seviyeyi düşürür; RMS'i koruyacak çarpan (derinlik 1'de ~+3 dB)
+inline float fanAutoGain (float depth, double edge)
+{
+    const double d = depth, ms = (1.0 - d) * (1.0 - d) + (1.0 - d) * d + d * d * (0.5 - edge / 3.0);
+    return (float) (1.0 / std::sqrt (juce::jmax (0.05, ms)));
 }
 
 inline float curveAt (const float* c, double x)   // 64 noktalı eğri, doğrusal ara değer. x: 0..1
@@ -86,6 +105,12 @@ inline float curveAt (const float* c, double x)   // 64 noktalı eğri, doğrusa
     return juce::jlimit (-1.f, 1.f, c[i] + (c[i + 1] - c[i]) * (float) (f - i));
 }
 // Seviye eğrisi: 0 = ayarlı seviye, -1 = sessiz, +1 = x1.5
+// DRY/WET eğrisi: 0 = knob değeri, -1 = tam kuru, +1 = tam efekt
+inline float wetGain (const float* c, float base, double x)
+{
+    const float v = curveAt (c, x);
+    return v < 0.f ? base * (1.f + v) : base + (1.f - base) * v;
+}
 inline float lvlGain (const float* c, double x) { const float v = curveAt (c, x); return v < 0.f ? 1.f + v : 1.f + 0.5f * v; }
 
 // Sabit güçlü pan, orta = 1.0. x: 0..1 (efekt sesi boyunca), off: Pan knob'unun sabit kayması

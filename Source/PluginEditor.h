@@ -48,7 +48,7 @@ class FxPanel : public juce::Component, private juce::Timer
 public:
     juce::Colour accent { Pal::faint };
     juce::Label title;
-    Knob k[5];                       // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan
+    Knob k[9];                       // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Reverb modu, 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma
     ChipBar notes, fanNotes;         // Stutter hızı / FAN hızı
 
     FxPanel()
@@ -92,7 +92,7 @@ public:
         title.setBounds (row0);
         in.removeFromTop (6);
         auto kr = in.removeFromTop (112);
-        for (int i : { 0, 1, 2, 4, 3 }) if (k[i].isVisible()) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }   // Seviye'nin yanında Pan
+        for (int i : { 0, 1, 2, 5, 7, 4, 6, 3, 8 }) if (k[i].isVisible()) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }   // Seviye'nin yanında Pan
         if (notes.isVisible())    notes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
         if (fanNotes.isVisible()) fanNotes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
     }
@@ -105,7 +105,7 @@ private:
     double t0 = 0.0;
 
     static double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
-    int wantedW() const { int n = 0; for (auto& kn : k) if (kn.isVisible()) ++n; return juce::jmax (400, 2 * kPad + n * 94 - 10); }
+    int wantedW() const { int n = 0; for (auto& kn : k) if (kn.isVisible()) ++n; return juce::jmax (520, 2 * kPad + n * 94 - 10); }
     int wantedH() const { return 14 + 24 + 6 + 112 + (notes.isVisible() ? 36 : 0) + (fanNotes.isVisible() ? 36 : 0) + 14; }
     float restX() const { return (float) (area.getRight() - wantedW() - kMargin); }
     float offX() const { return (float) area.getRight() + 12.f; }
@@ -164,7 +164,7 @@ private:
     void syncValues();
     void applyParam (int idx, float v);
     void showToast (const juce::String&);
-    void openAuto (bool pan, juce::Component& src);
+    void openAuto (int kind, juce::Component& src);   // kind: 0 pan, 1 seviye, 2 dry/wet
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciEditor)
 };

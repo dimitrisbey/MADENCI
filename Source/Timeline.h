@@ -180,6 +180,7 @@ public:
     explicit TimelineComponent (std::shared_ptr<TrackState> own) : ownTrack (std::move (own))
     {
         setWantsKeyboardFocus (true);
+        if (selId >= 0) selIds.push_back (selId);
         addChildComponent (pop);
         renameBox.setFont (uiFont (13.f));
         renameBox.setIndents (6, 4);
@@ -209,11 +210,19 @@ public:
     // host konumunu değiştir (MMC Locate); host durmuşsa çizgi hemen yeni yere gider
     void seekTo (double t) { cancelJob(); aud = false; rawSeek (t); }
 
+    // Oynat: kaynağı henüz duyulmamış reverse reverb / stutter varsa önce (vokal susturulmuş) taranır, hazırlıklar üretilir, sonra çalma başlar.
+    // Böylece efekt eklendiği gibi ilk dinlemede doğru çalar.
     void togglePlay()
     {
         if (! HostSeek::get().isOpen()) { noSeek(); return; }
         cancelJob(); aud = false;
-        if (ownTrack->isPlaying()) HostSeek::get().stop(); else HostSeek::get().play();
+        if (ownTrack->isPlaying()) { HostSeek::get().stop(); return; }
+        if (Settings::get().autoPrime)
+        {
+            auto q = missingRanges (nullptr, true);
+            if (! q.empty()) { afterJob = [] { HostSeek::get().play(); }; runJob (std::move (q)); if (jobOn) return; afterJob = nullptr; }
+        }
+        HostSeek::get().play();
     }
 
     // Seçili efektin etrafını (efektten önceki kısım dahil) çalar; döngü açıksa durmadan tekrarlar
@@ -223,9 +232,16 @@ public:
         if (! auditionRange (r)) return;
         if (! HostSeek::get().isOpen()) { noSeek(); return; }
         cancelJob();
-        rawSeek (r.a);
-        HostSeek::get().play();
-        aud = true; audStart = juce::Time::getMillisecondCounter(); cool = audStart + 600;
+        std::shared_ptr<TrackState> t; Effect sel;
+        if (Settings::get().autoPrime && getSelected (t, sel) && srcSeconds (sel, effBpm (t->hostBpm)) > 0.0
+            && ! t->capturedSec (sel.start, sel.start + srcSeconds (sel, effBpm (t->hostBpm))))
+        {
+            afterJob = [this] { startAudition(); };
+            runJob (missingRanges (&sel));
+            if (jobOn) return;
+            afterJob = nullptr;
+        }
+        startAudition();
     }
 
     //==============================================================
@@ -239,6 +255,7 @@ public:
     }
     void cancelJob()
     {
+        afterJob = nullptr; waitFn = nullptr;
         if (! jobOn) return;
         jobOn = false;
         gSilentUntil = 0;
@@ -275,22 +292,50 @@ public:
         touch();
     }
 
-    void select (std::shared_ptr<TrackState> t, int id)
+    void select (std::shared_ptr<TrackState> t, int id)   // tek seçim
     {
         selTrack = t; selId = id;
+        selIds.clear();
+        if (id >= 0) selIds.push_back (id);
         if (onSelectionChanged) onSelectionChanged();
         repaint();
     }
 
+    int selectionCount() const { return (int) selIds.size(); }
+    bool isSel (int id) const { return id >= 0 && std::find (selIds.begin(), selIds.end(), id) != selIds.end(); }
+
+    // Seçili tüm efektler (hangi kanalda olursa olsun)
+    std::vector<std::pair<std::shared_ptr<TrackState>, int>> selectedItems()
+    {
+        std::vector<std::pair<std::shared_ptr<TrackState>, int>> out;
+        for (auto& t : visibleTracks())
+            for (const auto& e : *t->getEffects())
+                if (isSel (e.id)) out.emplace_back (t, e.id);
+        return out;
+    }
+
     void deleteSelected()
     {
-        auto t = selTrack.lock();
-        if (t == nullptr) return;
-        auto v = *t->getEffects();
-        v.erase (std::remove_if (v.begin(), v.end(), [this] (const Effect& e) { return e.id == selId; }), v.end());
-        t->setEffects (std::move (v));
+        for (auto& t : visibleTracks())
+        {
+            auto v = *t->getEffects();
+            const auto n = v.size();
+            v.erase (std::remove_if (v.begin(), v.end(), [this] (const Effect& e) { return isSel (e.id); }), v.end());
+            if (v.size() != n) t->setEffects (std::move (v));
+        }
         select (nullptr, -1);
         touch();
+    }
+
+    void selectAll()
+    {
+        selIds.clear();
+        std::shared_ptr<TrackState> last; int lastId = -1;
+        for (auto& t : visibleTracks())
+            for (const auto& e : *t->getEffects()) { selIds.push_back (e.id); last = t; lastId = e.id; }
+        selTrack = last; selId = lastId;
+        if (onSelectionChanged) onSelectionChanged();
+        repaint();
     }
 
     void toggleMute (const std::shared_ptr<TrackState>& t, int id)
@@ -381,6 +426,15 @@ public:
 
         drawRuler (g);
 
+        if (marquee)
+        {
+            const auto r = juce::Rectangle<float> (mqA.toFloat(), mqB.toFloat());
+            g.setColour (Pal::accent.withAlpha (0.14f));
+            g.fillRect (r);
+            g.setColour (Pal::accent.withAlpha (0.85f));
+            g.drawRect (r, 1.f);
+        }
+
         const double t = shownTime();
         const float px = (float) timeToX (t);
         if (px >= (float) headerW && px <= (float) getWidth())
@@ -407,7 +461,8 @@ public:
     {
         grabKeyboardFocus();
         auto h = hitTest (e.getPosition());
-        dragMode = 0; panning = false; scrubbing = false; emptyClick = false;
+        dragMode = 0; panning = false; scrubbing = false; emptyClick = false; marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
+        const bool addMod = e.mods.isShiftDown() || e.mods.isCtrlDown() || e.mods.isCommandDown();
 
         if (e.x < headerW && e.y >= rulerH)   // sol başlık: efekt ikonu (tık = git, sağ tık = menü) ya da track'i sürükleyip sırala
         {
@@ -430,32 +485,66 @@ public:
         }
         if (e.mods.isPopupMenu())
         {
-            if (h.id >= 0) select (h.track, h.id);
+            if (h.id >= 0 && ! isSel (h.id)) select (h.track, h.id);   // seçili grubun üstüne sağ tık: menü tüm gruba uygulanır
             if (h.track != nullptr) showPop (h, e.getPosition(), xToTime (e.x));
             return;
         }
         if (h.id >= 0)
         {
-            if (e.mods.isAltDown())   // Alt + sürükle: kopyası farenin ucunda taşınır, bırakılan yere yerleşir
+            if (addMod && ! e.mods.isAltDown())   // Shift / Ctrl + tık: seçime ekle / çıkar
             {
-                auto v = *h.track->getEffects();
-                for (auto f : v)
-                    if (f.id == h.id) { f.id = nextEffectId(); h.id = f.id; v.push_back (f); break; }
-                h.track->setEffects (std::move (v));
-                touch();
+                toggleSel (h.track, h.id);
+                return;
             }
-            select (h.track, h.id);
+            if (! isSel (h.id)) select (h.track, h.id);
+            else { selTrack = h.track; selId = h.id; collapseOnUp = ! e.mods.isAltDown() && selIds.size() > 1; }   // grup içinde tık: sürüklemezse tek seçime iner
+
+            if (e.mods.isAltDown())   // Alt + sürükle: seçili TÜM efektlerin kopyaları farenin ucunda taşınır, bırakılan yere yerleşir
+            {
+                std::vector<int> copies; int primary = -1;
+                for (auto& t : visibleTracks())
+                {
+                    auto v = *t->getEffects();
+                    const auto n = v.size();
+                    for (size_t i = 0; i < n; ++i)
+                        if (isSel (v[i].id))
+                        {
+                            Effect f = v[i];
+                            const bool prim = f.id == h.id;
+                            f.id = nextEffectId();
+                            if (prim) primary = f.id;
+                            copies.push_back (f.id);
+                            v.push_back (f);
+                        }
+                    if (v.size() != n) t->setEffects (std::move (v));
+                }
+                if (primary >= 0)
+                {
+                    h.id = primary; selIds = copies; selTrack = h.track; selId = primary;
+                    if (onSelectionChanged) onSelectionChanged();
+                    touch();
+                }
+            }
             dragTrack = h.track; dragId = h.id; dragMode = h.part;
             dragT0 = xToTime (e.x);
             auto fx = h.track->getEffects();
             for (const auto& f : *fx)
                 if (f.id == h.id) { origStart = f.start; origLen = f.length; }
+            for (auto& it : selectedItems())
+                for (const auto& f : *it.first->getEffects())
+                    if (f.id == it.second) dragItems.push_back ({ it.first, it.second, f.start });
         }
-        else
+        else if (e.mods.isMiddleButtonDown())   // orta tuş + sürükle: görünümü kaydır
         {
-            select (nullptr, -1);
-            panning = true; emptyClick = e.x >= headerW && e.y >= rulerH; panX0 = e.x; panView0 = viewStart;
+            panning = true; panX0 = e.x; panView0 = viewStart;
         }
+        else if (e.x >= headerW && e.y >= rulerH)   // boş alanda basılı tut + sürükle: seçim kutusu; sadece tık: atla
+        {
+            mqBase = addMod ? selIds : std::vector<int>();
+            if (! addMod) select (nullptr, -1);
+            mqPending = true; emptyClick = true; mqA = e.getPosition();
+        }
+        else select (nullptr, -1);
     }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
@@ -497,7 +586,26 @@ public:
             repaint();
             return;
         }
+        if (mqPending)
+        {
+            if (! marquee && e.getPosition().getDistanceFrom (mqA) < 4) return;
+            marquee = true;
+            mqB = { juce::jlimit (headerW, getWidth(), e.x), juce::jlimit (rulerH, getHeight(), e.y) };
+            const auto r = juce::Rectangle<float> (mqA.toFloat(), mqB.toFloat());
+            auto ids = mqBase;
+            for (int id : effectsInRect (r)) if (std::find (ids.begin(), ids.end(), id) == ids.end()) ids.push_back (id);
+            if (ids != selIds)
+            {
+                selIds = ids;
+                const auto items = selectedItems();
+                if (! items.empty()) { selTrack = items.back().first; selId = items.back().second; } else { selTrack.reset(); selId = -1; }
+                if (onSelectionChanged) onSelectionChanged();
+            }
+            repaint();
+            return;
+        }
         if (dragMode == 0 || dragTrack == nullptr) return;
+        collapseOnUp = false;
 
         if (dragMode == 4)   // track sırası: sürüklenen kanal farenin geldiği sıraya geçer
         {
@@ -513,23 +621,42 @@ public:
             }
             return;
         }
-        if (dragMode == 1)   // dikey sürükleme: efekti başka vokal kanalına taşı
+        if (dragMode == 1)   // dikey sürükleme: seçili efektler (hepsi birlikte, aynı kanal farkıyla) başka vokal kanallarına taşınır
         {
             const int l = laneAt (e.y);
             auto tr = visibleTracks();
+            const auto idxOf = [&tr] (const std::shared_ptr<TrackState>& t) { return (int) (std::find (tr.begin(), tr.end(), t) - tr.begin()); };
             if (l >= 0 && tr[(size_t) l] != dragTrack)
             {
-                moveEffect (dragTrack, tr[(size_t) l], dragId);
-                dragTrack = tr[(size_t) l];
-                select (dragTrack, dragId);
+                const int dl = l - idxOf (dragTrack);
+                bool ok = true;
+                for (auto& it : dragItems) { const int k = idxOf (it.track) + dl; if (k < 0 || k >= (int) tr.size()) ok = false; }
+                if (ok)
+                {
+                    for (auto& it : dragItems)
+                    {
+                        auto dst = tr[(size_t) (idxOf (it.track) + dl)];
+                        if (dst != it.track) { moveEffect (it.track, dst, it.id); it.track = dst; }
+                    }
+                    dragTrack = tr[(size_t) l];
+                    selTrack = dragTrack;
+                }
             }
         }
         const double xt = xToTime (e.x), dt = xt - dragT0, os = origStart, ol = origLen;
         const int mode = dragMode;
+        if (mode == 1)   // yatay: seçili hepsi aynı miktarda kayar
+        {
+            for (auto& it : dragItems)
+            {
+                const double s0 = it.start0;
+                modify (it.track, it.id, [s0, dt] (Effect& f) { f.start = s0 + dt; });
+            }
+            return;
+        }
         modify (dragTrack, dragId, [mode, os, ol, dt, xt] (Effect& f)
         {
-            if (mode == 1) f.start = os + dt;
-            else if (mode == 2) { const double ns = juce::jlimit (0.0, os + ol - 0.05, os + dt); f.start = ns; f.length = os + ol - ns; }
+            if (mode == 2) { const double ns = juce::jlimit (0.0, os + ol - 0.05, os + dt); f.start = ns; f.length = os + ol - ns; }
             else if (mode == 3) f.length = ol + dt;
             else if (mode == 5) { f.fadeIn = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeOut), xt - f.start); if (f.fadeIn < 0.02) f.fadeIn = 0.0; }          // sol üst köşe: fade-in
             else if (mode == 6) { f.fadeOut = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeIn), f.start + f.length - xt); if (f.fadeOut < 0.02) f.fadeOut = 0.0; }   // sağ üst köşe: fade-out
@@ -539,8 +666,10 @@ public:
     void mouseUp (const juce::MouseEvent& e) override
     {
         if (scrubbing) seekTo (xToTime (e.x));
-        else if (panning && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
+        else if (mqPending && ! marquee && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
+        else if (collapseOnUp && dragMode != 0 && ! e.mouseWasDraggedSinceMouseDown()) select (dragTrack, dragId);       // grup içinde sürüklemeden tık: tek seçim
         dragMode = 0; panning = false; scrubbing = false; emptyClick = false; dragTrack = nullptr;
+        marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
         repaint();
     }
 
@@ -574,6 +703,7 @@ public:
     {
         if (k == juce::KeyPress::escapeKey) { pop.close(); return true; }
         if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelected(); return true; }
+        if (k == juce::KeyPress ('a', juce::ModifierKeys::commandModifier, 0)) { selectAll(); return true; }
         if (k == juce::KeyPress::spaceKey) { togglePlay(); return true; }
         if (k == juce::KeyPress::homeKey) { seekTo (0.0); return true; }
         return false;
@@ -605,13 +735,23 @@ private:
     int& selId = ownTrack->ui.selId;
     double& viewStart = ownTrack->ui.viewStart;
     double& pps = ownTrack->ui.pps;
+    // çoklu seçim: ana seçim (selTrack / selId, kontrol kartı onu gösterir) + seçili tüm id'ler
+    std::vector<int> selIds;
+    struct DragItem { std::shared_ptr<TrackState> track; int id; double start0; };
+    std::vector<DragItem> dragItems;
+    bool marquee = false, mqPending = false, collapseOnUp = false;
+    juce::Point<int> mqA, mqB;
+    std::vector<int> mqBase;
+    std::function<void()> afterJob, waitFn;   // tarama bitince (hazırlıklar üretilince) yapılacak iş
+    juce::uint32 waitMin = 0, waitDeadline = 0;
     int dragId = -1, dragMode = 0, panX0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası, 5 fade-in, 6 fade-out
     bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false;
     double pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     double clock = 0.0, clkOff = 0.0, clkWall = 0.0, clkPt = 0.0;
     juce::uint32 lastScrubMs = 0, lastEditMs = 0, audStart = 0, cool = 0;
     Job job;
-    std::map<int, juce::int64> tried;   // otomatik taramada aynı efekt durumunu bir kereden fazla deneme
+    struct Tried { juce::int64 stamp = 0; int n = 0; };
+    std::map<int, Tried> tried;   // otomatik taramada aynı efekt durumu en çok 2 kez (oynatırken 3 kez) denenir
 
     void noSeek() { if (onNoSeekOutput) onNoSeekOutput(); }
     void touch() { lastEditMs = juce::Time::getMillisecondCounter(); repaint(); }
@@ -637,7 +777,7 @@ private:
     //==============================================================
     // Kaynak taraması
 
-    std::vector<Range> missingRanges (const Effect* only)
+    std::vector<Range> missingRanges (const Effect* only, bool forPlay = false)
     {
         std::vector<Range> v;
         for (auto& t : Registry::get().list())
@@ -645,9 +785,16 @@ private:
             {
                 const double n = srcSeconds (e, effBpm (t->hostBpm));
                 if (n <= 0.0) continue;
-                const juce::int64 stamp = (juce::int64) std::llround (e.start * 1000.0) * 100003 + (juce::int64) std::llround (n * 1000.0);
-                if (only != nullptr ? e.id != only->id : (t->capturedSec (e.start, e.start + n) || tried[e.id] == (stamp ^ (juce::int64) (reinterpret_cast<std::uintptr_t> (t.get()) >> 4)))) continue;
-                tried[e.id] = stamp ^ (juce::int64) (reinterpret_cast<std::uintptr_t> (t.get()) >> 4);
+                const juce::int64 stamp = ((juce::int64) std::llround (e.start * 1000.0) * 100003 + (juce::int64) std::llround (n * 1000.0)) ^ (juce::int64) (reinterpret_cast<std::uintptr_t> (t.get()) >> 4);
+                if (only != nullptr) { if (e.id != only->id) continue; }
+                else
+                {
+                    auto& tr = tried[e.id];
+                    if (t->capturedSec (e.start, e.start + n)) { tr.n = 0; continue; }
+                    if (tr.stamp != stamp) { tr.stamp = stamp; tr.n = 0; }
+                    if (e.muted || tr.n >= (forPlay ? 3 : 2)) continue;   // başarısız taramalar sonsuza dek tekrarlanmaz
+                    ++tr.n;
+                }
                 v.push_back ({ juce::jmax (0.0, e.start - 0.25), e.start + n + 0.1 });   // host'un yerleşmesi için payla
             }
         return mergeRanges (std::move (v));
@@ -714,17 +861,23 @@ private:
         if (! done && ! userStop && now <= job.deadline) return;
 
         HostSeek::get().stop();
-        if (userStop) { jobOn = false; gSilentUntil = 0; return; }   // kullanıcı durdurdu: konumuna dokunma
+        if (userStop) { jobOn = false; gSilentUntil = 0; afterJob = nullptr; return; }   // kullanıcı durdurdu: konumuna dokunma
         if (++job.i < job.q.size()) { beginRange(); return; }
         jobOn = false;
         gSilentUntil = 0;
         rawSeek (job.back);
+        if (auto* w = ownTrack->wake.load()) w->notify();   // hazırlıklar hemen üretilsin
+        if (afterJob)   // oynat / dinle isteği bekliyordu: hazırlıklar üretilince başlar (en çok 1.5 sn bekler)
+        {
+            waitFn = std::move (afterJob); afterJob = nullptr;
+            waitMin = juce::Time::getMillisecondCounter() + 120; waitDeadline = waitMin + 1400;
+        }
     }
 
     void autoPrime (juce::uint32 now)
     {
         if (! Settings::get().autoPrime || ownTrack->isPlaying() || isMouseButtonDownAnywhere()
-            || now - lastEditMs < 700 || ! HostSeek::get().isOpen()) return;
+            || now - lastEditMs < 250 || waitFn || ! HostSeek::get().isOpen()) return;
         runJob (missingRanges (nullptr));
     }
 
@@ -775,7 +928,8 @@ private:
         else
         {
             stepLoop (now);
-            if (++tick % 8 == 0) autoPrime (now);
+            if (waitFn && now >= waitMin && (sourcesReady() || now > waitDeadline)) { auto f = std::move (waitFn); waitFn = nullptr; f(); }
+            if (++tick % 3 == 0) autoPrime (now);
         }
         if (pendingValid && ! scrubbing && ownTrack->playTime.load() != pendingSnap) pendingValid = false;   // host hareket etti
 
@@ -790,6 +944,60 @@ private:
 
     //==============================================================
     // Çizim
+
+    void toggleSel (const std::shared_ptr<TrackState>& t, int id)
+    {
+        const auto it = std::find (selIds.begin(), selIds.end(), id);
+        if (it != selIds.end()) selIds.erase (it);
+        else { selIds.push_back (id); selTrack = t; selId = id; }
+        if (selId >= 0 && ! isSel (selId))   // ana seçim çıkarıldı: kalanlardan biri ana olur
+        {
+            const auto items = selectedItems();
+            if (! items.empty()) { selTrack = items.back().first; selId = items.back().second; } else { selTrack.reset(); selId = -1; }
+        }
+        if (onSelectionChanged) onSelectionChanged();
+        repaint();
+    }
+
+    std::vector<int> effectsInRect (juce::Rectangle<float> r)
+    {
+        std::vector<int> out;
+        auto tracks = visibleTracks();
+        const int lh = laneHeight ((int) tracks.size());
+        for (size_t li = 0; li < tracks.size(); ++li)
+        {
+            auto fx = tracks[li]->getEffects();
+            std::vector<int> rowOf, rowsOf;
+            layoutRows (*fx, rowOf, rowsOf);
+            for (size_t i = 0; i < fx->size(); ++i)
+                if (bubbleRect ((*fx)[i], rulerH + (int) li * lh, lh, rowOf[i], rowsOf[i]).intersects (r)) out.push_back ((*fx)[i].id);
+        }
+        return out;
+    }
+
+    void startAudition()
+    {
+        Range r;
+        if (! auditionRange (r)) return;
+        rawSeek (r.a);
+        HostSeek::get().play();
+        aud = true; audStart = juce::Time::getMillisecondCounter(); cool = audStart + 600;
+    }
+
+    // Kaynağı duyulmuş her reverse reverb / stutter için hazırlık (render) tamam mı
+    bool sourcesReady()
+    {
+        for (auto& t : Registry::get().list())
+        {
+            const double bpm = effBpm (t->hostBpm);
+            for (auto& e : *t->getEffects())
+            {
+                const double n = srcSeconds (e, bpm);
+                if (n > 0.0 && ! e.muted && t->capturedSec (e.start, e.start + n) && ! t->isReady (e.id)) return false;
+            }
+        }
+        return true;
+    }
 
     // üst üste binen efektler ayrı satırlara dizilir
     // rowsOf: efektin bulunduğu çakışma kümesinin satır sayısı (tek başına duran efekt = 1, tam yükseklik)
@@ -905,18 +1113,31 @@ private:
         const juce::Colour g1 (0xff8e8e93), g2 (0xff58585d);
         if (id >= 0)
         {
-            bool muted = false, fan = false, isFan = false, isDelay = false, dark = false;
-            for (auto& f : *track->getEffects()) if (f.id == id) { muted = f.muted; fan = f.fan; isFan = f.type == Fan; isDelay = f.type == Delay; dark = f.dark; }
-            if (! isFan) it.push_back ({ TR (fan ? "FAN KAPA" : "FAN"), {}, fxC1 (Fan), fxC2 (Fan), 3 });
-            if (isDelay) it.push_back ({ TR (dark ? "KARANLIK KAPA" : "KARANLIK SES"), {}, juce::Colour (0xff6e6ea8), juce::Colour (0xff2b2b4f), 4 });
-            it.push_back ({ TR (muted ? "SESİ AÇ" : "SUSTUR"), {}, g1, g2, 1 });
+            const auto group = selectedItems();   // sağ tık seçili grubun üstündeyse hepsine, değilse sadece buna uygulanır
+            bool allMuted = true, allFan = true, anyNonFan = false, isDelay = false, dark = false;
+            for (auto& gi : group)
+                for (auto& f : *gi.first->getEffects())
+                    if (f.id == gi.second)
+                    {
+                        if (! f.muted) allMuted = false;
+                        if (f.type != Fan) { anyNonFan = true; if (! f.fan) allFan = false; }
+                        isDelay = f.type == Delay; dark = f.dark;
+                    }
+            const bool single = group.size() == 1;
+            if (anyNonFan) it.push_back ({ TR (allFan ? "FAN KAPA" : "FAN"), {}, fxC1 (Fan), fxC2 (Fan), 3 });
+            if (single && isDelay) it.push_back ({ TR (dark ? "KARANLIK KAPA" : "KARANLIK SES"), {}, juce::Colour (0xff6e6ea8), juce::Colour (0xff2b2b4f), 4 });
+            it.push_back ({ TR (allMuted ? "SESİ AÇ" : "SUSTUR"), {}, g1, g2, 1 });
             it.push_back ({ TR ("SİL"), {}, juce::Colour (0xffff6961), juce::Colour (0xffd70015), 2 });
-            pop.onPick = [this, track, id] (int r)
+            pop.onPick = [this, group, allMuted, allFan, track, id] (int r)
             {
-                if (r == 1) toggleMute (track, id);
-                else if (r == 3) toggleFan (track, id);
+                if (r == 1) { for (auto& gi : group) modify (gi.first, gi.second, [allMuted] (Effect& f) { f.muted = ! allMuted; }); }
+                else if (r == 3)
+                {
+                    for (auto& gi : group) modify (gi.first, gi.second, [allFan] (Effect& f) { if (f.type != Fan) f.fan = ! allFan; });
+                    if (onSelectionChanged) onSelectionChanged();   // kontrol paneli yenilensin (seçim bozulmaz)
+                }
                 else if (r == 4) toggleDark (track, id);
-                else { select (track, id); deleteSelected(); }
+                else deleteSelected();
             };
             pop.open (std::move (it), true, p.toFloat());
             return;
@@ -1046,7 +1267,7 @@ private:
             g.fillRoundedRectangle (b, b.getWidth() * 0.32f);
             g.setColour (juce::Colours::white.withAlpha (al));
             g.fillPath (Icon::fx (e.type), Icon::fx (e.type).getTransformToScaleToFit (b.reduced (b.getWidth() * 0.2f), true));
-            if (e.id == selId && tr == selTrack.lock())
+            if (isSel (e.id))
             {
                 g.setColour (juce::Colours::white);
                 g.drawRoundedRectangle (b.expanded (1.5f), b.getWidth() * 0.32f + 1.5f, 1.6f);
@@ -1081,7 +1302,7 @@ private:
             const auto& e = (*fx)[i];
             const auto c1 = e.muted ? m1 : fxC1 (e.type), c2 = e.muted ? m2 : fxC2 (e.type);
             const auto b = bubbleRect (e, r.getY(), r.getHeight(), rowOf[i], rowsOf[i]);
-            const bool sel = e.id == selId && tr == selTrack.lock();
+            const bool sel = isSel (e.id);
             const bool needs = e.type == ReverseReverb || e.type == Stutter;
             const bool ready = ! needs || tr->isReady (e.id);
             const float al = (ready ? 1.f : 0.55f) * (e.muted ? 0.8f : 1.f);
@@ -1167,6 +1388,9 @@ private:
                 if (e.fan) label << "  " << (e.type == Fan ? "" : "FAN ") << noteDef (e.fanDiv).name;
                 if (e.type == Delay) label << "  " << noteDef (e.div).name << " ×" << delayReps (e, bpm);
                 if (e.dark) label << "  KARANLIK";
+                if (e.type == Delay && e.pingPong) label << "  PING PONG";
+                if (e.type == ReverseReverb) label << "  " << kRevModeNames[juce::jlimit (0, 3, e.mode)];
+                if (e.wet < 0.995f || hasWet (e)) label << "  WET";
                 if (hasPan (e) || e.panPos != 0.f) label << "  PAN";
                 if (hasLvl (e)) label << "  VOL";
                 g.setColour (juce::Colours::white.withAlpha (e.muted ? 0.65f : 0.96f));

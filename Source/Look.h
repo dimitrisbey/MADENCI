@@ -169,8 +169,23 @@ namespace Icon
         p.addEllipse (.44f, .44f, .12f, .12f);
         return p;
     }
+    inline juce::Path drop()      // damla (Dry/Wet)
+    {
+        juce::Path p;
+        p.startNewSubPath (.5f, .10f);
+        p.cubicTo (.5f, .10f, .84f, .50f, .84f, .64f);
+        p.cubicTo (.84f, .82f, .68f, .92f, .5f, .92f);
+        p.cubicTo (.32f, .92f, .16f, .82f, .16f, .64f);
+        p.cubicTo (.16f, .50f, .5f, .10f, .5f, .10f);
+        p.closeSubPath();
+        return p;
+    }
     inline juce::Path forParam (const juce::String& n)
     {
+        if (n.startsWith ("Dry")) return drop();
+        if (n.startsWith ("Ping")) return pan();
+        if (n.startsWith ("Mod")) return room();
+        if (n.startsWith (TR ("Yumuşat"))) return clock();
         if (n.startsWith ("Oda")) return room();
         if (n.startsWith ("Tekrar")) return repeat();
         if (n.startsWith ("Pitch")) return pitch();
@@ -348,16 +363,18 @@ struct Knob : juce::Slider
     int decimals = 2;
     std::function<juce::String (double)> fmt;   // özel değer yazısı (ör. Pan: L 40% / C / R 40%)
     std::function<void()> onRightClick;         // sağ tık (otomasyon)
+    bool toggle = false;                        // açık / kapalı düğmesi (Ping Pong): tık = değiştir, sürükleme yok
 
     void mouseDown (const juce::MouseEvent& e) override
     {
         rightDown = e.mods.isPopupMenu();
         if (rightDown) { if (onRightClick) onRightClick(); return; }
+        if (toggle) { toggleDown = true; setValue (getValue() > 0.5 ? 0.0 : 1.0, juce::sendNotificationSync); return; }
         juce::Slider::mouseDown (e);
     }
-    void mouseDrag (const juce::MouseEvent& e) override { if (! rightDown) juce::Slider::mouseDrag (e); }
-    void mouseUp (const juce::MouseEvent& e) override { if (! rightDown) juce::Slider::mouseUp (e); rightDown = false; }
-    void mouseDoubleClick (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDoubleClick (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { if (! rightDown && ! toggleDown) juce::Slider::mouseDrag (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! rightDown && ! toggleDown) juce::Slider::mouseUp (e); rightDown = toggleDown = false; }
+    void mouseDoubleClick (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu() && ! toggle) juce::Slider::mouseDoubleClick (e); }
 
     Knob()
     {
@@ -410,5 +427,5 @@ struct Knob : juce::Slider
     }
 
 private:
-    bool rightDown = false;
+    bool rightDown = false, toggleDown = false;
 };

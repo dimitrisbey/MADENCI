@@ -72,9 +72,6 @@ static void loadCache (TrackState& t, const juce::String& id)
         if (o.getLastModificationTime() < juce::Time::getCurrentTime() - juce::RelativeTime::days (120)) o.deleteFile();
 }
 
-static constexpr float kPhoneMakeup = 1.8f;   // Telefon efekti makeup gain (+5 dB): bant daralınca vokal seviyesi düşmesin
-// tanh: expm1 tabanlı (std::tanh'tan ~3x hızlı, fark ~1e-7). ±9'da float olarak zaten ±1
-static inline float fastTanh (float x) { const float t = std::expm1 (2.f * juce::jlimit (-9.f, 9.f, x)); return t / (t + 2.f); }
 static constexpr float kSilence = 0.002f;   // bunun altı "ses yok": waveform'a yazılmaz, çizilmez
 
 MadenciProcessor::BusesProperties MadenciProcessor::makeBuses()
@@ -144,7 +141,7 @@ void MadenciProcessor::prepareToPlay (double sampleRate, int)
     for (auto& L : lanes)
         for (int c = 0; c < 2; ++c)
         {
-            L->ph[c].set (true, 350.0, sr); L->pl1[c].set (false, 3300.0, sr); L->pl2[c].set (false, 3300.0, sr);
+            L->phn[c].prepare (sr);
             L->dk1[c].set (false, 800.0, sr); L->dk2[c].set (false, 800.0, sr);
         }
     setLatencySamples (0);
@@ -158,7 +155,7 @@ void MadenciProcessor::resetDsp()
     {
         for (auto& p : L->ps) p.reset();
         L->thickId = -1;
-        for (int c = 0; c < 2; ++c) { L->ph[c].reset(); L->pl1[c].reset(); L->pl2[c].reset(); L->dk1[c].reset(); L->dk2[c].reset(); }
+        for (int c = 0; c < 2; ++c) { L->phn[c].reset(); L->dk1[c].reset(); L->dk2[c].reset(); }
         L->phoneOn = L->darkOn = false;
     }
 }
@@ -169,7 +166,7 @@ MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) cons
     k.type = e.type;
     k.s = (juce::int64) std::llround (e.start * sr);
     k.n = (juce::int64) std::llround (srcSeconds (e, bpm) * sr);
-    if (e.type == ReverseReverb) k.a = e.p[0];
+    if (e.type == ReverseReverb) { k.a = e.p[0]; k.div = e.mode; }   // div: reverb modu
     else { k.a = (float) stutterReps (e, bpm); k.div = e.div; k.bpm = bpm; }
     return k;
 }
@@ -264,10 +261,19 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lan
     for (int i = 0; i < T; ++i) l[(size_t) i] = src[(size_t) (T - 1 - i)];
     auto r = l;
 
+    // Mod: 0 chamber (eski ses), 1 hall (uzun, açık), 2 room (kısa, loş), 3 plate (parlak, yoğun). Oda knob'u her modda boyutu ölçekler.
+    float size = k.a, damp = 0.35f;
+    switch (k.div)
+    {
+        case 1: size = 0.4f + 0.6f * k.a;  damp = 0.25f; break;
+        case 2: size = 0.45f * k.a;        damp = 0.55f; break;
+        case 3: size = 0.3f + 0.5f * k.a;  damp = 0.08f; break;
+        default: break;
+    }
     juce::Reverb reverb;
     reverb.setSampleRate (sr);
     juce::Reverb::Parameters p;
-    p.roomSize = k.a; p.damping = 0.35f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f; p.freezeMode = 0.0f;
+    p.roomSize = juce::jlimit (0.f, 1.f, size); p.damping = damp; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f; p.freezeMode = 0.0f;
     reverb.setParameters (p);
     reverb.processStereo (l.data(), r.data(), total);
 
@@ -395,6 +401,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 {
                     L.live.push_back ({ &e, Mod::make (e, (double) a, (double) (b - a), bpm, sr), a, b, dd, sa, sn, rr });
                     if (e.type == Thick) L.live.back().ratio = std::pow (2.f, e.p[0] / 12.f);
+                    L.live.back().pp = e.pingPong && mainCh > 1;   // mono kanalda ping pong anlamsız
                     if (e.type == Delay)
                     {
                         auto& v = L.live.back();
@@ -460,7 +467,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 {
                     float s[2] = { pl.p->d[0][(size_t) k] * pl.gain, pl.p->d[1][(size_t) k] * pl.gain };
                     pl.mod.apply (tin, s);
-                    add[0] += s[0]; add[1] += s[1];
+                    const float wg = pl.mod.wet (tin);
+                    add[0] += s[0] * wg; add[1] += s[1] * wg;
                 }
             }
 
@@ -477,7 +485,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     pitchShift2 (L.ps[0], L.ps[1], in[0], in[1], (1.f - v.ratio) / thickWin, thickWin, s[0], s[1]);
                     s[0] *= e.p[1]; s[1] *= e.p[1];
                     v.mod.apply (tin, s);
-                    add[0] += s[0]; add[1] += s[1];
+                    const float wg = v.mod.wet (tin);
+                    add[0] += s[0] * wg; add[1] += s[1] * wg;
                     continue;
                 }
                 if (e.type == Delay)   // toplamsal: bölgenin sesi nota aralığıyla tekrar tekrar geri gelir, her yankı bir öncekinden kısık
@@ -491,7 +500,9 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                             const float fo = (float) (src - v.sa), fe = (float) (v.sn - 1 - (src - v.sa));
                             const float edge = (fo >= edgeN && fe >= edgeN) ? 1.f : juce::jmin (1.f, fo / edgeN, fe / edgeN);   // sadece 2 ms'lik kenarlarda bölme
                             const float g = v.g[k - 1] * edge;
-                            for (int c = 0; c < 2; ++c) d2[c] += L.ring[c][(size_t) (src & L.ringMask)] * g;
+                            const size_t ri = (size_t) (src & L.ringMask);
+                            if (v.pp) d2[(k & 1) != 0 ? 0 : 1] += 0.5f * (L.ring[0][ri] + L.ring[1][ri]) * g;   // PING PONG: tek yankı sırayla sol, çift yankı sağ
+                            else for (int c = 0; c < 2; ++c) d2[c] += L.ring[c][ri] * g;
                         }
                     if (e.dark)   // KARANLIK SES: yankılar alçak geçiren filtreden geçer
                     {
@@ -500,7 +511,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                         for (int c = 0; c < 2; ++c) d2[c] = L.dk2[c].process (L.dk1[c].process (d2[c]));
                     }
                     v.mod.apply (tin, d2);
-                    add[0] += d2[0]; add[1] += d2[1];
+                    const float wg = v.mod.wet (tin);
+                    add[0] += d2[0] * wg; add[1] += d2[1] * wg;
                     continue;
                 }
                 if (e.type == TapeStop)   // yavaşlama (hız 1 -> 0, okuma konumu a + S (u - u²/2)), sonra 'Bitiş' ms'lik geri açılma (hız 0 -> 1); ses hızla birlikte kısılıp açılır
@@ -522,18 +534,19 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     }
                 }
                 if (e.type == Fan) { s[0] *= e.p[0]; s[1] *= e.p[0]; }
-                else if (e.type == Phone)   // 350 Hz - 3.3 kHz bant + otomatik makeup + yumuşak sınır
+                else if (e.type == Phone)   // dar bant + ahize tepesi + satürasyon + 8 kHz hat (bkz. PhoneChain)
                 {
                     phAct = true;
-                    if (! L.phoneOn) { for (int c = 0; c < 2; ++c) { L.ph[c].reset(); L.pl1[c].reset(); L.pl2[c].reset(); } L.phoneOn = true; }
-                    for (int c = 0; c < 2; ++c) s[c] = fastTanh (L.pl2[c].process (L.pl1[c].process (L.ph[c].process (in[c]))) * kPhoneMakeup) * e.p[0];
+                    if (! L.phoneOn) { for (int c = 0; c < 2; ++c) L.phn[c].reset(); L.phoneOn = true; }
+                    for (int c = 0; c < 2; ++c) s[c] = L.phn[c].process (in[c]) * e.p[0];
                 }
                 v.mod.apply (tin, s);   // Fan tipinde s = kuru ses, FAN uygulanır
                 // Kuru sesin yerini alır; kenarlarda 2 ms yumuşak geçiş. Ek lane'lerde kuru ses çıkışta yok: sadece efekt eklenir.
                 const float edgeE = e.type == TapeStop ? (float) juce::jmax (1.0, 0.015 * sr) : edgeN;   // tape geri açılınca canlı sese 15 ms'lik geçiş
                 const float fa = (float) (tin - v.a), fb = (float) (v.b - tin);
                 const float w = (fa >= edgeN && fb >= edgeE) ? 1.f : juce::jmin (1.f, fa / edgeN, fb / edgeE);   // bölme sadece kenarlarda
-                for (int c = 0; c < 2; ++c) add[c] += w * (s[c] - (li == 0 ? in[c] : 0.f));
+                const float wg = w * v.mod.wet (tin);   // DRY/WET: kuru sesin yerini alma oranı
+                for (int c = 0; c < 2; ++c) add[c] += wg * (s[c] - (li == 0 ? in[c] : 0.f));
             }
             if (! tAct) L.thickId = -1;
             if (! dkAct) L.darkOn = false;
@@ -585,6 +598,16 @@ static void writeFx (juce::XmlElement& xml, TrackState& t)
         x->setAttribute ("fout", e.fadeOut);
         x->setAttribute ("ppos", (double) e.panPos);
         x->setAttribute ("dark", e.dark);
+        x->setAttribute ("wet", (double) e.wet);
+        x->setAttribute ("pp", e.pingPong);
+        x->setAttribute ("mode", e.mode);
+        x->setAttribute ("fsm", (double) e.fanSmooth);
+        if (hasWet (e))
+        {
+            juce::StringArray wv;
+            for (float v : e.wc) wv.add (juce::String (v, 3));
+            x->setAttribute ("wcv", wv.joinIntoString (" "));
+        }
         if (hasLvl (e))
         {
             juce::StringArray lv;
@@ -612,7 +635,7 @@ static std::vector<Effect> readFx (const juce::XmlElement& xml, int ver)
         e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x->getDoubleAttribute ("p0", e.p[0]));
         e.p[1] = juce::jlimit (fi.p[1].mn, fi.p[1].mx, (float) x->getDoubleAttribute ("p1", e.p[1]));
         e.p[2] = juce::jlimit (fi.p[2].mn, fi.p[2].mx, (float) x->getDoubleAttribute ("p2", e.p[2]));
-        e.div = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("div", e.div));
+        e.div = juce::jlimit (0, kNumBasicNotes - 1, x->getIntAttribute ("div", e.div));
         e.muted = x->getBoolAttribute ("mute", false);
         e.fan = type == Fan || x->getBoolAttribute ("fan", false);
         e.fanDiv = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("fdiv", e.fanDiv));
@@ -623,6 +646,12 @@ static std::vector<Effect> readFx (const juce::XmlElement& xml, int ver)
         for (int i = 0; i < kPanN && i < pv.size(); ++i) e.pan[i] = juce::jlimit (-1.f, 1.f, pv[i].getFloatValue());
         e.panPos = juce::jlimit (-1.f, 1.f, (float) x->getDoubleAttribute ("ppos", 0.0));
         e.dark = x->getBoolAttribute ("dark", false);
+        e.wet = juce::jlimit (0.f, 1.f, (float) x->getDoubleAttribute ("wet", 1.0));
+        e.pingPong = x->getBoolAttribute ("pp", false);
+        e.mode = juce::jlimit (0, 3, x->getIntAttribute ("mode", 0));
+        e.fanSmooth = juce::jlimit (0.f, 300.f, (float) x->getDoubleAttribute ("fsm", 2.0));
+        const auto wv = juce::StringArray::fromTokens (x->getStringAttribute ("wcv"), false);
+        for (int i = 0; i < kPanN && i < wv.size(); ++i) e.wc[i] = juce::jlimit (-1.f, 1.f, wv[i].getFloatValue());
         const auto lv = juce::StringArray::fromTokens (x->getStringAttribute ("lvl"), false);
         for (int i = 0; i < kPanN && i < lv.size(); ++i) e.lvl[i] = juce::jlimit (-1.f, 1.f, lv[i].getFloatValue());
         if (type == Fan && ver < 4) e.p[0] = fi.p[0].def;        // eski Fan'ın Seviye'si yoktu
@@ -641,7 +670,7 @@ static std::vector<Effect> readFx (const juce::XmlElement& xml, int ver)
 void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     juce::XmlElement xml ("MADENCI");
-    xml.setAttribute ("ver", 4);
+    xml.setAttribute ("ver", 5);
     xml.setAttribute ("name", state->name);
     xml.setAttribute ("ord", state->order.load());
     xml.setAttribute ("midiOut", HostSeek::get().current());
