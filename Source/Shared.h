@@ -204,6 +204,9 @@ struct TrackState
     struct Ui { double viewStart = 0.0, pps = 80.0; int selId = -1; std::weak_ptr<TrackState> selTrack; } ui;
 
     juce::String name;
+    std::weak_ptr<TrackState> parent;       // bus girişi (sidechain) lane'i ise: bağlı olduğu plugin instance'ının ana track'i
+    std::atomic<bool> hidden { false };     // kullanılmayan bus girişi lane'i listede görünmez
+    juce::String displayName() const { auto p = parent.lock(); return p != nullptr ? p->name + TR (" › ") + name : name; }
     std::atomic<int> readyIds[32] {};   // hazır (render edilmiş) reverse reverb / stutter efekt id'leri
     void setReady (int id, bool on)
     {
@@ -251,21 +254,22 @@ class Registry
 public:
     static Registry& get() { static Registry r; return r; }
 
-    void add (const std::shared_ptr<TrackState>& t)
+    void add (const std::shared_ptr<TrackState>& t, const juce::String& nm = {})
     {
         const juce::ScopedLock l (cs);
-        t->name = "Vokal " + juce::String (++counter);
+        t->name = nm.isEmpty() ? "Vokal " + juce::String (++counter) : nm;
         tracks.push_back (t);
     }
-    std::vector<std::shared_ptr<TrackState>> list()
+    std::vector<std::shared_ptr<TrackState>> list (bool includeHidden = false)
     {
         const juce::ScopedLock l (cs);
         std::vector<std::shared_ptr<TrackState>> out;
         for (auto it = tracks.begin(); it != tracks.end();)
         {
             auto s = it->lock();
-            if (s != nullptr && s->alive) { out.push_back (s); ++it; }
-            else it = tracks.erase (it);
+            if (s == nullptr || ! s->alive) { it = tracks.erase (it); continue; }
+            if (includeHidden || ! s->hidden) out.push_back (s);
+            ++it;
         }
         return out;
     }

@@ -174,6 +174,11 @@ public:
     {
         setWantsKeyboardFocus (true);
         addChildComponent (pop);
+        renameBox.setFont (uiFont (13.f));
+        renameBox.setIndents (6, 4);
+        renameBox.onReturnKey = renameBox.onFocusLost = [this] { commitRename(); };
+        renameBox.onEscapeKey = [this] { renaming = nullptr; renameBox.setVisible (false); };
+        addChildComponent (renameBox);
         startTimerHz (30);
     }
     ~TimelineComponent() override { cancelJob(); ownTrack->calib = false; stopTimer(); }
@@ -417,6 +422,21 @@ public:
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
+        if (e.x < headerW && e.y >= rulerH)   // kanal adına çift tık: yeniden adlandır
+        {
+            const int l = laneAt (e.y);
+            auto tr = visibleTracks();
+            if (l >= 0)
+            {
+                renaming = tr[(size_t) l];
+                renameBox.setText (renaming->name, false);
+                renameBox.setBounds (4, rulerH + l * laneHeight ((int) tr.size()) + 8, headerW - 8, 24);
+                renameBox.setVisible (true);
+                renameBox.grabKeyboardFocus();
+                renameBox.selectAll();
+            }
+            return;
+        }
         const auto h = hitTest (e.getPosition());
         if (h.id < 0) return;
         select (h.track, h.id);
@@ -506,6 +526,15 @@ public:
 private:
     static constexpr int headerW = 124, rulerH = 30;
     Pop pop;
+    juce::TextEditor renameBox;
+    std::shared_ptr<TrackState> renaming;
+    void commitRename()
+    {
+        if (renaming != nullptr && renameBox.getText().trim().isNotEmpty()) renaming->name = renameBox.getText().trim();
+        renaming = nullptr;
+        renameBox.setVisible (false);
+        repaint();
+    }
     bool animating = false;
     std::unordered_map<const TrackState*, std::vector<float>> reveal;   // waveform dilimlerinin belirme animasyonu (0..1)
     struct Range { double a = 0.0, b = 0.0; };
@@ -760,7 +789,7 @@ private:
             pop.open (std::move (it), true, p.toFloat());
             return;
         }
-        for (int i = 0; i < NumFx; ++i) it.push_back ({ TR (fxInfo (i).name), Icon::fx (i), fxC1 (i), fxC2 (i), 10 + i });
+        for (int i = 0; i < NumFx; ++i) it.push_back ({ TR (fxInfo (i).name), Icon::fx (i), g1, g2, 10 + i });
         if (anyEffects()) it.push_back ({ TR (allMuted() ? "BÜTÜN EFEKTLERİ AÇ" : "BÜTÜN EFEKTLERİ SUSTUR"), {}, g1, g2, 100, true });
         pop.onPick = [this, track, t] (int r)
         {
@@ -846,7 +875,7 @@ private:
                 const float s = rv[(size_t) (b >> 2)];
                 pk = juce::jmax (pk, v * (s * (2.f - s)));   // ease-out
             }
-            if (pk < 0.f) continue;
+            if (pk < 0.002f) continue;   // sessiz yer: çizgi çizme
             const float a = juce::jmax (1.3f, juce::jmin (1.f, std::sqrt (pk)) * half);
             p.addRoundedRectangle ((float) timeToX ((double) k * barT), mid - a, bw, a * 2.f, bw * 0.5f);
         }
@@ -859,7 +888,7 @@ private:
     void drawLane (juce::Graphics& g, const std::shared_ptr<TrackState>& tr, juce::Rectangle<int> r, int index)
     {
         auto head = r.removeFromLeft (headerW);
-        const bool own = tr == ownTrack;
+        const bool own = tr == ownTrack || tr->parent.lock() == ownTrack;
 
         g.setColour (Pal::panel);
         g.fillRect (head);
@@ -869,7 +898,7 @@ private:
         g.fillEllipse ((float) head.getX() + 14.f, (float) head.getY() + 16.f, 7.f, 7.f);
         g.setColour (own ? Pal::text : Pal::dim);
         g.setFont (uiFont (13.f, true));
-        g.drawText (tr->name, head.getX() + 28, head.getY() + 10, head.getWidth() - 34, 19, juce::Justification::left, true);
+        g.drawText (tr->displayName(), head.getX() + 28, head.getY() + 10, head.getWidth() - 34, 19, juce::Justification::left, true);
 
         g.setColour (index % 2 ? Pal::lane.brighter (0.015f) : Pal::lane);
         g.fillRect (r);
@@ -925,19 +954,19 @@ private:
                 }
             }
 
-            if (sel)
+            if (sel)   // seçili: dolgu değil halka (altındaki waveform kararmasın)
             {
-                g.setColour (c1.withAlpha (0.28f));
-                g.fillRoundedRectangle (b.expanded (4.f), rad + 4.f);
+                g.setColour (c1.withAlpha (0.45f));
+                g.drawRoundedRectangle (b.expanded (3.f), rad + 3.f, 3.f);
             }
             juce::Path bp; bp.addRoundedRectangle (b, rad);
-            if (! e.muted) juce::DropShadow (c2.withAlpha (0.35f), 10, { 0, 3 }).drawForPath (g, bp);
-            g.setGradientFill (juce::ColourGradient (c1.withAlpha (0.96f * al), b.getX(), b.getY(), c2.withAlpha (0.96f * al), b.getRight(), b.getBottom(), false));
+            // yarı saydam gradient: efektin içinden waveform görünür
+            g.setGradientFill (juce::ColourGradient (c1.withAlpha (0.34f * al), b.getX(), b.getY(), c2.withAlpha (0.22f * al), b.getRight(), b.getBottom(), false));
             g.fillPath (bp);
-            g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.20f), 0.f, b.getY(), juce::Colours::white.withAlpha (0.f), 0.f, b.getY() + b.getHeight() * 0.55f, false));
+            g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.08f), 0.f, b.getY(), juce::Colours::white.withAlpha (0.f), 0.f, b.getY() + b.getHeight() * 0.5f, false));
             g.fillPath (bp);
-            g.setColour (sel ? juce::Colours::white : juce::Colours::white.withAlpha (0.16f));
-            g.strokePath (bp, juce::PathStrokeType (sel ? 1.8f : 1.f));
+            g.setColour (sel ? juce::Colours::white : c1.withAlpha (0.85f * al));
+            g.strokePath (bp, juce::PathStrokeType (sel ? 1.8f : 1.2f));
 
             if (b.getWidth() > 46.f)
             {

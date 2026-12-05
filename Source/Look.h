@@ -92,6 +92,42 @@ namespace Icon
         }
         return p;
     }
+    inline juce::Path room()      // yayılan halkalar (reverb odası)
+    {
+        juce::Path p;
+        for (float r : { .14f, .28f, .42f })
+        {
+            juce::Path a; a.addCentredArc (.26f, .5f, r, r, 0.f, 0.6f, 2.54f, true);
+            p.addPath (stroked (a, .08f));
+        }
+        p.addEllipse (.18f, .42f, .16f, .16f);
+        return p;
+    }
+    inline juce::Path speaker()   // seviye
+    {
+        juce::Path p;
+        p.startNewSubPath (.12f, .38f); p.lineTo (.28f, .38f); p.lineTo (.50f, .20f); p.lineTo (.50f, .80f); p.lineTo (.28f, .62f); p.lineTo (.12f, .62f); p.closeSubPath();
+        for (float r : { .18f, .32f })
+        {
+            juce::Path a; a.addCentredArc (.50f, .5f, r, r, 0.f, 0.8f, 2.34f, true);
+            p.addPath (stroked (a, .08f));
+        }
+        return p;
+    }
+    inline juce::Path pitch()     // yukarı / aşağı oklar
+    {
+        juce::Path p;
+        p.addTriangle (.28f, .14f, .08f, .48f, .48f, .48f);
+        p.addTriangle (.72f, .86f, .52f, .52f, .92f, .52f);
+        return p;
+    }
+    inline juce::Path forParam (const juce::String& n)
+    {
+        if (n.startsWith ("Oda")) return room();
+        if (n.startsWith ("Tekrar")) return repeat();
+        if (n.startsWith ("Pitch")) return pitch();
+        return speaker();
+    }
     inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : layers(); }
     inline juce::Path clock()
     {
@@ -248,5 +284,64 @@ struct MadenciLook : juce::LookAndFeel_V4
         g.fillPath (path);
         g.setColour (Pal::line.brighter (0.2f));
         g.strokePath (path, juce::PathStrokeType (1.f));
+    }
+};
+
+// Döner düğme: ortasında parametre ikonu, altında değer ve isim. Dikey sürükle / tekerlek / çift tık = varsayılan.
+struct Knob : juce::Slider
+{
+    juce::String name, suffix;
+    juce::Path icon;
+    juce::Colour col { Pal::accent };
+    int decimals = 2;
+
+    Knob()
+    {
+        setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+        setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+        setMouseDragSensitivity (160);
+        setScrollWheelEnabled (true);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto b = getLocalBounds().toFloat();
+        const float d = juce::jmin (b.getWidth(), b.getHeight() - 32.f);
+        const juce::Rectangle<float> k (b.getCentreX() - d * 0.5f, b.getY() + 2.f, d, d);
+        const auto c = k.getCentre();
+        const float R = d * 0.5f - 3.f, a0 = juce::MathConstants<float>::pi * 1.25f, a1 = juce::MathConstants<float>::pi * 2.75f;
+        const float prop = (float) valueToProportionOfLength (getValue()), ang = a0 + prop * (a1 - a0);
+        const bool hot = isMouseOverOrDragging();
+
+        juce::Path track, val;
+        track.addCentredArc (c.x, c.y, R, R, 0.f, a0, a1, true);
+        val.addCentredArc (c.x, c.y, R, R, 0.f, a0, ang, true);
+        g.setColour (Pal::line.brighter (0.25f));
+        g.strokePath (track, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        if (prop > 0.001f)
+        {
+            g.setColour (col);
+            g.strokePath (val, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+
+        const auto face = k.reduced (9.f);
+        g.setGradientFill (juce::ColourGradient (Pal::field.brighter (hot ? 0.25f : 0.12f), face.getX(), face.getY(), Pal::field.darker (0.3f), face.getRight(), face.getBottom(), false));
+        g.fillEllipse (face);
+        g.setColour (juce::Colours::white.withAlpha (0.08f));
+        g.drawEllipse (face, 1.f);
+        g.setColour (hot ? juce::Colours::white : Pal::text.withAlpha (0.85f));
+        g.fillPath (icon, icon.getTransformToScaleToFit (face.reduced (face.getWidth() * 0.26f), true));
+
+        const float px = c.x + R * std::sin (ang), py = c.y - R * std::cos (ang);   // ibre noktası
+        g.setColour (juce::Colours::white);
+        g.fillEllipse (px - 3.f, py - 3.f, 6.f, 6.f);
+
+        auto txt = b.withTop (k.getBottom() + 1.f).toNearestInt();
+        g.setColour (Pal::text);
+        g.setFont (monoFont (12.f));
+        g.drawText (juce::String (getValue(), decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
+        g.setColour (Pal::dim);
+        g.setFont (uiFont (11.5f));
+        g.drawText (name, txt, juce::Justification::centredTop, false);
     }
 };

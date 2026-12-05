@@ -103,20 +103,14 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     addAndMakeVisible (syncBtn);
 
     // inspector
-    for (auto* s : { &s1, &s2 })
-    {
-        s->setSliderStyle (juce::Slider::LinearHorizontal);
-        s->setTextBoxStyle (juce::Slider::TextBoxRight, false, 62, 22);
-        addChildComponent (s);
-    }
-    s1.onValueChange = [this] { applyParam (0, (float) s1.getValue()); };
-    s2.onValueChange = [this] { applyParam (1, (float) s2.getValue()); };
+    for (auto* k : { &k1, &k2 }) addChildComponent (k);
+    k1.onValueChange = [this] { applyParam (0, (float) k1.getValue()); };
+    k2.onValueChange = [this] { applyParam (1, (float) k2.getValue()); };
 
-    for (auto* l : { &l1, &l2, &selLabel, &status, &timeLabel }) addAndMakeVisible (l);
+    for (auto* l : { &selLabel, &status, &timeLabel }) addAndMakeVisible (l);
     selLabel.setFont (uiFont (15.f, true));
     status.setJustificationType (juce::Justification::centredRight);
     status.setFont (uiFont (12.f));
-    for (auto* l : { &l1, &l2 }) { l->setColour (juce::Label::textColourId, Pal::dim); l->setFont (uiFont (12.5f)); }
 
     for (int i = 0; i < kNumNotes; ++i) notes.items.add (noteDef (i).name);
     notes.onPick = [this] (int d)
@@ -163,7 +157,7 @@ void MadenciEditor::refreshPanel()
     std::shared_ptr<TrackState> t; Effect e;
     const bool has = timeline.getSelected (t, e);
     if (has != hasSel) { hasSel = has; resized(); }
-    for (juce::Component* c : { (juce::Component*) &l1, (juce::Component*) &l2, (juce::Component*) &s1, (juce::Component*) &s2 })
+    for (juce::Component* c : { (juce::Component*) &k1, (juce::Component*) &k2 })
         c->setVisible (has);
     notes.setVisible (has && e.type == Stutter);
     selLabel.setVisible (has);
@@ -179,16 +173,22 @@ void MadenciEditor::refreshPanel()
     accent = juce::Colour (fi.colour);
     selLabel.setFont (uiFont (15.f, true));
     selLabel.setColour (juce::Label::textColourId, Pal::text);
-    selLabel.setText (TR (fi.name) + "   " + t->name, juce::dontSendNotification);
-    l1.setText (TR (fi.p[0].name), juce::dontSendNotification);
-    l2.setText (TR (fi.p[1].name), juce::dontSendNotification);
-    for (auto* s : { &s1, &s2 }) s->setColour (juce::Slider::trackColourId, accent);
-    s1.setRange (fi.p[0].mn, fi.p[0].mx, fi.p[0].step);
-    s2.setRange (fi.p[1].mn, fi.p[1].mx, fi.p[1].step);
-    s1.setNumDecimalPlacesToDisplay (fi.p[0].step >= 1.f ? 0 : 2);
-    s1.setTextValueSuffix (e.type == Stutter ? TR (" ×") : e.type == Thick ? juce::String (" st") : juce::String());
-    s1.setValue (e.p[0], juce::dontSendNotification);
-    s2.setValue (e.p[1], juce::dontSendNotification);
+    selLabel.setText (TR (fi.name) + "   " + t->displayName(), juce::dontSendNotification);
+    Knob* ks[2] = { &k1, &k2 };
+    for (int i = 0; i < 2; ++i)
+    {
+        auto& k = *ks[i];
+        k.col = accent;
+        k.name = TR (fi.p[i].name);
+        k.icon = Icon::forParam (fi.p[i].name);
+        k.setRange (fi.p[i].mn, fi.p[i].mx, fi.p[i].step);
+        k.setDoubleClickReturnValue (true, fi.p[i].def);
+        k.decimals = fi.p[i].step >= 1.f ? 0 : fi.p[i].step >= 0.1f ? 1 : 2;
+        k.suffix = {};
+        k.setValue (e.p[i], juce::dontSendNotification);
+        k.repaint();
+    }
+    k1.suffix = e.type == Stutter ? TR (" ×") : e.type == Thick ? juce::String (" st") : juce::String();
     notes.col = accent;
     notes.sel = e.div;
     notes.repaint();
@@ -269,7 +269,7 @@ void MadenciEditor::resized()
 
     if (hasSel)
     {
-        auto bottom = a.removeFromBottom (128);
+        auto bottom = a.removeFromBottom (184);
         cardR = bottom.reduced (14, 10);
         auto in = cardR.reduced (22, 12);
 
@@ -279,13 +279,11 @@ void MadenciEditor::resized()
         selLabel.setBounds (row0);
 
         in.removeFromTop (6);
-        auto left = in.removeFromLeft (in.getWidth() / 2);
-        auto r1 = left.removeFromTop (34), r2 = left.removeFromTop (34);
-        l1.setBounds (r1.removeFromLeft (76)); s1.setBounds (r1);
-        l2.setBounds (r2.removeFromLeft (76)); s2.setBounds (r2);
-
+        k1.setBounds (in.removeFromLeft (100));
+        in.removeFromLeft (10);
+        k2.setBounds (in.removeFromLeft (100));
         in.removeFromLeft (28);
-        notes.setBounds (in.removeFromTop (32).withTrimmedRight (4));
+        notes.setBounds (in.removeFromTop (32).translated (0, 22).withTrimmedRight (4));
     }
     else
     {

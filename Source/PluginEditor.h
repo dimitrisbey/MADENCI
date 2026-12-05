@@ -50,8 +50,8 @@ private:
     juce::TextButton scanBtn { "Tara" }, syncBtn;
     IconButton prevBtn, playBtn, loopBtn;
     ChipBar notes;
-    juce::Label timeLabel, status, selLabel, l1, l2;
-    juce::Slider s1, s2;
+    juce::Label timeLabel, status, selLabel;
+    Knob k1, k2;
     juce::Rectangle<int> barR, cardR;
     juce::Colour accent { Pal::faint };
     juce::String toastText;

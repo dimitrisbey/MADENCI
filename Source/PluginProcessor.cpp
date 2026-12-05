@@ -72,28 +72,55 @@ static void loadCache (TrackState& t, const juce::String& id)
         if (o.getLastModificationTime() < juce::Time::getCurrentTime() - juce::RelativeTime::days (120)) o.deleteFile();
 }
 
+static constexpr float kSilence = 0.002f;   // bunun altı "ses yok": waveform'a yazılmaz, çizilmez
+
+MadenciProcessor::BusesProperties MadenciProcessor::makeBuses()
+{
+    auto b = BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                                                    .withOutput ("Output", juce::AudioChannelSet::stereo(), true);
+    for (int i = 0; i < kAux; ++i) b = b.withInput ("Vokal " + juce::String (i + 1), juce::AudioChannelSet::stereo(), false);
+    return b;
+}
+
 MadenciProcessor::MadenciProcessor()
-    : AudioProcessor (BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
-                                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      state (std::make_shared<TrackState>())
+    : AudioProcessor (makeBuses()), state (std::make_shared<TrackState>())
 {
     Registry::get().add (state);
-    fx = state->getEffects();
-    plays.reserve (256);
+    for (int i = 0; i <= kAux; ++i)
+    {
+        lanes[i] = std::make_unique<Lane>();
+        auto& L = *lanes[i];
+        L.plays.reserve (256);
+        if (i == 0) { L.state = state; L.active = true; }
+        else
+        {
+            L.state = std::make_shared<TrackState>();
+            L.state->parent = state;
+            L.state->hidden = true;   // bus girişi bağlanınca görünür
+            Registry::get().add (L.state, "Kanal " + juce::String (i));
+        }
+        L.fx = L.state->getEffects();
+    }
     worker.startThread();
 }
 
 MadenciProcessor::~MadenciProcessor()
 {
-    state->alive = false;
+    for (auto& L : lanes) L->state->alive = false;
     worker.stopThread (3000);
-    if (state->dirty.load()) saveCache (*state);
+    for (auto& L : lanes) if (L->state->dirty.load()) saveCache (*L->state);
 }
 
 bool MadenciProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 {
     const auto o = l.getMainOutputChannelSet();
-    return (o == juce::AudioChannelSet::stereo() || o == juce::AudioChannelSet::mono()) && o == l.getMainInputChannelSet();
+    if (! ((o == juce::AudioChannelSet::stereo() || o == juce::AudioChannelSet::mono()) && o == l.getMainInputChannelSet())) return false;
+    for (int i = 1; i <= kAux; ++i)
+    {
+        const auto c = l.getChannelSet (true, i);
+        if (! (c.isDisabled() || c == juce::AudioChannelSet::mono() || c == juce::AudioChannelSet::stereo())) return false;
+    }
+    return true;
 }
 
 void MadenciProcessor::prepareToPlay (double sampleRate, int)
@@ -102,10 +129,10 @@ void MadenciProcessor::prepareToPlay (double sampleRate, int)
         const juce::ScopedLock l (workLock);
         sr = sampleRate;
         srI = juce::jmax<juce::int64> (1, std::llround (sr));
-        state->setAudioRate (sr);
+        for (auto& L : lanes) L->state->setAudioRate (sr);
     }
     clickLen = (int) (0.006 * sr);
-    for (int c = 0; c < 2; ++c) ps[c].buf.assign (16384, 0.f);
+    for (auto& L : lanes) for (auto& p : L->ps) p.buf.assign (16384, 0.f);
     setLatencySamples (0);
     resetDsp();
     hasExpected = false;
@@ -113,8 +140,11 @@ void MadenciProcessor::prepareToPlay (double sampleRate, int)
 
 void MadenciProcessor::resetDsp()
 {
-    for (auto& p : ps) p.reset();
-    thickId = -1;
+    for (auto& L : lanes)
+    {
+        for (auto& p : L->ps) p.reset();
+        L->thickId = -1;
+    }
 }
 
 MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) const
@@ -134,14 +164,16 @@ void MadenciProcessor::work (juce::Thread& t)
     {
         {
             const juce::ScopedLock l (workLock);
-            refreshPreps();
+            for (auto& L : lanes) if (L->active) refreshPreps (*L);
             const auto now = juce::Time::getMillisecondCounter();
             if (now - lastPlayMs.load() < 500)   // çalarken önümüzdeki parçaları önceden ayır: audio thread'de new olmasın
             {
                 const auto ci = playPos.load() >> TrackState::kChunkBits;
-                for (juce::int64 k = 0; k < 3; ++k) state->chunk (ci + k, true);
+                for (auto& L : lanes)
+                    if (L->active) for (juce::int64 k = 0; k < 3; ++k) L->state->chunk (ci + k, true);
             }
-            else if (state->dirty.load() && now - lastPlayMs.load() > 2000) saveCache (*state);
+            else if (now - lastPlayMs.load() > 2000)
+                for (auto& L : lanes) if (L->state->dirty.load()) saveCache (*L->state);
         }
         t.wait (25);
     }
@@ -149,16 +181,17 @@ void MadenciProcessor::work (juce::Thread& t)
 
 // Efektleri hazır olanlarla karşılaştırır. Kaynak tam yakalandıysa (sayfa sayfa) ve hazırlık eskiyse (konum / uzunluk / oda / not / tekrar / BPM değişti
 // ya da bölgenin kaynağı yeniden çalındı) yeniden üretir. Eskimiş hazırlık listede kalabilir ama audio thread Key eşleşmedikçe onu çalmaz.
-void MadenciProcessor::refreshPreps()
+void MadenciProcessor::refreshPreps (Lane& L)
 {
-    const auto effects = state->getEffects();
+    auto& st = *L.state;
+    const auto effects = st.getEffects();
     std::shared_ptr<const PrepSet> cur;
-    { const juce::SpinLock::ScopedLockType l (swLock); cur = swPub; }
+    { const juce::SpinLock::ScopedLockType l (L.swLock); cur = L.swPub; }
 
-    const int tick = refreshTick.load();
-    const bool force = tick != lastTick;
-    lastTick = tick;
-    const double bpm = effBpm (state->hostBpm.load());
+    const int tick = L.refreshTick.load();
+    const bool force = tick != L.lastTick;
+    L.lastTick = tick;
+    const double bpm = effBpm (st.hostBpm.load());
 
     PrepSet next;
     bool changed = false;
@@ -168,36 +201,36 @@ void MadenciProcessor::refreshPreps()
         const auto k = keyOf (e, bpm);
         std::shared_ptr<const Prep> p;
         for (const auto& w : *cur) if (w->id == e.id) p = w;
-        if ((p == nullptr || ! (p->key == k) || force) && k.n > 0 && state->captured (k.s, k.n))
-            if (auto n = e.type == ReverseReverb ? renderSwell (e, k) : renderStutter (e, k)) { p = n; changed = true; }
+        if ((p == nullptr || ! (p->key == k) || force) && k.n > 0 && st.captured (k.s, k.n))
+            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k) : renderStutter (L, e, k)) { p = n; changed = true; }
         if (p != nullptr) next.push_back (p);
-        state->setReady (e.id, p != nullptr && p->key == k);
+        st.setReady (e.id, p != nullptr && p->key == k);
     }
     for (const auto& w : *cur)   // silinen efektler
         if (std::none_of (next.begin(), next.end(), [&] (const auto& n) { return n->id == w->id; }))
         {
-            state->setReady (w->id, false);
+            st.setReady (w->id, false);
             changed = true;
         }
     if (! changed) return;
 
     auto pub = std::make_shared<const PrepSet> (std::move (next));
     {
-        const juce::SpinLock::ScopedLockType l (swLock);
-        swPub = pub;
+        const juce::SpinLock::ScopedLockType l (L.swLock);
+        L.swPub = pub;
     }
-    retired.push_back (cur);
-    if (retired.size() > 4) retired.erase (retired.begin());
+    L.retired.push_back (cur);
+    if (L.retired.size() > 4) L.retired.erase (L.retired.begin());
 }
 
 // Reverse reverb: bölgenin ilk T örneğini ters çevir -> reverb -> tekrar ters çevir.
 // Sonuç bölge başlangıcından önce biter (swell): t0 = start - T, uzunluk 2T. Çalma sırasında gecikmesiz okunur.
-std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (const Effect& e, const Key& k)
+std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lane& L, const Effect& e, const Key& k)
 {
     const auto T = k.n;
     const int total = (int) (T * 2);
     std::vector<float> src ((size_t) T);
-    if (! state->readAudio (k.s, T, src.data())) return nullptr;
+    if (! L.state->readAudio (k.s, T, src.data())) return nullptr;
 
     auto sw = std::make_shared<Prep>();
     sw->id = e.id; sw->key = k; sw->t0 = k.s - T;
@@ -226,13 +259,13 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (con
 
 // Stutter: bölgenin ilk 'dilim' kadarı (nota süresi, projenin BPM'inden) vokal girmeden ÖNCE art arda tekrarlanır;
 // son tekrar tam bölge başlangıcında biter ve gerçek vokal girer. Tekrarlar nota ızgarasına oturur (bölge dilimden kısaysa kalan sessizlik = ritmik boşluk).
-std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (const Effect& e, const Key& k)
+std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (Lane& L, const Effect& e, const Key& k)
 {
     const auto n = k.n;
     const auto slice = (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr);
     const int reps = (int) k.a;
     std::vector<float> src ((size_t) n);
-    if (n <= 0 || n > slice || ! state->readAudio (k.s, n, src.data())) return nullptr;
+    if (n <= 0 || n > slice || ! L.state->readAudio (k.s, n, src.data())) return nullptr;
 
     auto p = std::make_shared<Prep>();
     p->id = e.id; p->key = k; p->t0 = k.s - slice * reps;
@@ -249,13 +282,25 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (c
 void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
-    const int n = buffer.getNumSamples(), nch = buffer.getNumChannels();
-    if (nch < 1) return;
-    for (int c = 2; c < nch; ++c) buffer.clear (c, 0, n);
+    const int n = buffer.getNumSamples(), mainCh = getChannelCountOfBus (false, 0);
+    if (mainCh < 1 || buffer.getNumChannels() < 1) return;   // ek giriş kanalları (bus lane'leri) buffer'da ana kanallardan sonra gelir: dokunma
 
-    state->blockMs = juce::Time::getMillisecondCounter();
-    state->tryGetEffects (fx);
-    { const juce::SpinLock::ScopedTryLockType l (swLock); if (l.isLocked()) swCur = swPub; }
+    const auto nowMs = juce::Time::getMillisecondCounter();
+    for (int i = 0; i <= kAux; ++i)
+    {
+        auto& L = *lanes[i];
+        if (i > 0)
+        {
+            L.nCh = getChannelCountOfBus (true, i);
+            L.firstCh = L.nCh > 0 ? getChannelIndexInProcessBlockBuffer (true, i, 0) : 0;
+            L.active = L.nCh > 0;
+            L.state->hidden = L.nCh <= 0;
+        }
+        if (! L.active) continue;
+        L.state->blockMs = nowMs;
+        L.state->tryGetEffects (L.fx);
+        { const juce::SpinLock::ScopedTryLockType l (L.swLock); if (l.isLocked()) L.swCur = L.swPub; }
+    }
 
     bool playing = true, havePos = false;
     juce::int64 pos = internalPos;
@@ -264,108 +309,162 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             playing = info->getIsPlaying();
             if (auto t = info->getTimeInSamples()) { pos = *t; havePos = true; }
-            if (auto b = info->getBpm()) { bpmHost = std::round (*b * 100.0) / 100.0; state->hostBpm = bpmHost; }   // 0.01'e yuvarla: float gürültüsü hazırlıkları geçersiz kılmasın
+            if (auto b = info->getBpm()) { bpmHost = std::round (*b * 100.0) / 100.0; for (auto& L : lanes) L->state->hostBpm = bpmHost; }   // 0.01'e yuvarla: float gürültüsü hazırlıkları geçersiz kılmasın
         }
     if (! havePos) internalPos += n;
 
-    state->playing = playing;
+    for (auto& L : lanes) if (L->active) L->state->playing = playing;
     if (! playing) { hasExpected = false; return; }   // durunca dry geçir
 
     lastPlayMs = juce::Time::getMillisecondCounter();
-    state->dirty = true;
-
-    if (! hasExpected || pos != expectedPos) { resetDsp(); runStart = pos; curBucket = -1; }   // seek / loop: yeni oynatma parçası
+    if (! hasExpected || pos != expectedPos)   // seek / loop: yeni oynatma parçası
+    {
+        resetDsp(); runStart = pos;
+        for (auto& L : lanes) L->curBucket = -1;
+    }
     expectedPos = pos + n;
     hasExpected = true;
-    state->playTime = (double) pos / sr;
-    state->playWall = juce::Time::getMillisecondCounterHiRes() * 0.001;
     playPos = pos;
+    const double wall = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const double bpm = effBpm (lanes[0]->state->hostBpm.load());
+    const bool calib = lanes[0]->state->calib.load();
 
-    // Bu blokta çalınacak hazır swell / stutter'lar. Efektle birebir eşleşmeyen (eski) hazırlık çalınmaz.
-    const double bpm = effBpm (state->hostBpm.load());
-    plays.clear();
-    bool endsHere = false;
-    for (const auto& e : *fx)
+    float* o0 = buffer.getWritePointer (0);
+    float* o1 = mainCh > 1 ? buffer.getWritePointer (1) : nullptr;
+
+    // Lane 0 yerinde (dry = giriş) işlenir, ek lane'ler (bus kanalları) kendi girişlerinden okuyup çıkışa efekt EKLER.
+    for (int li = 0; li <= kAux; ++li)
     {
-        if ((e.type != ReverseReverb && e.type != Stutter)) continue;
-        const auto k = keyOf (e, bpm);
-        const auto last = k.s + k.n - 1;
-        if (k.n > 0 && last >= pos && last < pos + n) endsHere = true;   // kaynak şimdi çalındı -> blok sonunda yenile
-        for (const auto& p : *swCur)
-            if (p->id == e.id)
+        auto& L = *lanes[li];
+        if (! L.active) continue;
+        auto& st = *L.state;
+        st.dirty = true;
+        st.playTime = (double) pos / sr;
+        st.playWall = wall;
+
+        // Bu blokta çalınacak hazır swell / stutter'lar. Efektle birebir eşleşmeyen (eski) hazırlık çalınmaz.
+        L.plays.clear();
+        bool endsHere = false;
+        for (const auto& e : *L.fx)
+        {
+            if ((e.type != ReverseReverb && e.type != Stutter)) continue;
+            const auto k = keyOf (e, bpm);
+            const auto last = k.s + k.n - 1;
+            if (k.n > 0 && last >= pos && last < pos + n) endsHere = true;   // kaynak şimdi çalındı -> blok sonunda yenile
+            for (const auto& p : *L.swCur)
+                if (p->id == e.id)
+                {
+                    if (! e.muted && p->key == k && L.plays.size() < L.plays.capacity()) L.plays.push_back ({ p.get(), e.p[1] });
+                    break;
+                }
+        }
+
+        const float* i0 = li == 0 ? o0 : buffer.getReadPointer (L.firstCh);
+        const float* i1 = li == 0 ? (o1 != nullptr ? o1 : o0) : (L.nCh > 1 ? buffer.getReadPointer (L.firstCh + 1) : i0);
+
+        for (int i = 0; i < n; ++i)
+        {
+            const juce::int64 tin = pos + i;
+            const float in[2] = { i0[i], i1[i] };
+
+            if (tin >= 0)
             {
-                if (! e.muted && p->key == k && plays.size() < plays.capacity()) plays.push_back ({ p.get(), e.p[1] });
-                break;
+                // waveform: dilim = 1/200 sn, tam bölme (örnek hızından bağımsız, zamanla kayma yok). Sessiz dilimler kaydedilmez.
+                const auto b = tin * TrackState::kPerSec / srI;
+                if (b < TrackState::kBuckets)
+                {
+                    if (b != L.curBucket) { L.curPeak = L.curBucket < 0 ? juce::jmax (0.f, st.peaks[(size_t) b].load (std::memory_order_relaxed)) : 0.f; L.curBucket = b; }
+                    L.curPeak = juce::jmax (L.curPeak, std::abs (in[0]), std::abs (in[1]));
+                    if (L.curPeak > kSilence) st.peaks[(size_t) b].store (L.curPeak, std::memory_order_relaxed);
+                }
+                st.putAudio (tin, 0.5f * (in[0] + in[1]));   // swell / stutter kaynağı + diske yazılacak önbellek
+                if ((tin & 255) == 255 && tin - runStart >= 255) st.markPage (tin);   // sayfa baştan sona bu oynatmada yazıldı
             }
+
+            float add[2] = { 0.f, 0.f };
+            for (const auto& pl : L.plays)
+            {
+                const auto k = tin - pl.p->t0;
+                if (k >= 0 && k < (juce::int64) pl.p->d[0].size())
+                    for (int c = 0; c < 2; ++c) add[c] += pl.p->d[c][(size_t) k] * pl.gain;
+            }
+
+            const double tt = (double) tin / sr;
+            bool tAct = false;
+            for (const auto& e : *L.fx)
+            {
+                if (e.type != Thick || e.muted || tt < e.start || tt >= e.start + e.length) continue;
+                tAct = true;
+                if (e.id != L.thickId) { L.thickId = e.id; L.ps[0].reset(); L.ps[1].reset(); }
+                const float ratio = std::pow (2.f, e.p[0] / 12.f);
+                for (int c = 0; c < 2; ++c) add[c] += L.ps[c].process (in[c], ratio, (float) (0.05 * sr)) * e.p[1];
+            }
+            if (! tAct) L.thickId = -1;
+
+            if (li == 0 && calib && tin >= 0)   // senkron kalibrasyonu: her tam saniyede kısa tık, arayüz de aynı anda yanıp söner
+            {
+                if (tin % srI == 0) clickLeft = clickLen;
+                if (clickLeft > 0)
+                {
+                    const float v = 0.5f * std::sin (juce::MathConstants<float>::twoPi * 1800.f * (float) (clickLen - clickLeft) / (float) sr) * (float) clickLeft / (float) clickLen;
+                    add[0] += v; add[1] += v; --clickLeft;
+                }
+            }
+
+            o0[i] += add[0];
+            if (o1 != nullptr) o1[i] += add[1];
+        }
+        if (endsHere) ++L.refreshTick;
     }
 
-    float* ch0 = buffer.getWritePointer (0);
-    float* ch1 = nch > 1 ? buffer.getWritePointer (1) : nullptr;
-    const bool calib = state->calib.load();
-
-    for (int i = 0; i < n; ++i)
-    {
-        const juce::int64 tin = pos + i;
-        const float in[2] = { ch0[i], ch1 != nullptr ? ch1[i] : ch0[i] };
-
-        if (tin >= 0)
-        {
-            // waveform: dilim = 1/200 sn, tam bölme (örnek hızından bağımsız, zamanla kayma yok)
-            const auto b = tin * TrackState::kPerSec / srI;
-            if (b < TrackState::kBuckets)
-            {
-                if (b != curBucket) { curPeak = curBucket < 0 ? juce::jmax (0.f, state->peaks[(size_t) b].load (std::memory_order_relaxed)) : 0.f; curBucket = b; }
-                curPeak = juce::jmax (curPeak, std::abs (in[0]), std::abs (in[1]));
-                state->peaks[(size_t) b].store (curPeak, std::memory_order_relaxed);
-            }
-            state->putAudio (tin, 0.5f * (in[0] + in[1]));   // swell / stutter kaynağı + diske yazılacak önbellek
-            if ((tin & 255) == 255 && tin - runStart >= 255) state->markPage (tin);   // sayfa baştan sona bu oynatmada yazıldı
-        }
-
-        float out[2] = { in[0], in[1] };
-        for (const auto& pl : plays)
-        {
-            const auto k = tin - pl.p->t0;
-            if (k >= 0 && k < (juce::int64) pl.p->d[0].size())
-                for (int c = 0; c < 2; ++c) out[c] += pl.p->d[c][(size_t) k] * pl.gain;
-        }
-
-        const double tt = (double) tin / sr;
-        bool tAct = false;
-        for (const auto& e : *fx)
-        {
-            if (e.type != Thick || e.muted || tt < e.start || tt >= e.start + e.length) continue;
-            tAct = true;
-            if (e.id != thickId) { thickId = e.id; ps[0].reset(); ps[1].reset(); }
-            const float ratio = std::pow (2.f, e.p[0] / 12.f);
-            for (int c = 0; c < 2; ++c) out[c] += ps[c].process (in[c], ratio, (float) (0.05 * sr)) * e.p[1];
-        }
-        if (! tAct) thickId = -1;
-
-        if (calib && tin >= 0)   // senkron kalibrasyonu: her tam saniyede kısa tık, arayüz de aynı anda yanıp söner
-        {
-            if (tin % srI == 0) clickLeft = clickLen;
-            if (clickLeft > 0)
-            {
-                const float v = 0.5f * std::sin (juce::MathConstants<float>::twoPi * 1800.f * (float) (clickLen - clickLeft) / (float) sr) * (float) clickLeft / (float) clickLen;
-                out[0] += v; out[1] += v; --clickLeft;
-            }
-        }
-
-        ch0[i] = out[0];
-        if (ch1 != nullptr) ch1[i] = out[1];
-    }
-
-    if (endsHere) ++refreshTick;
-    if (silentNow()) buffer.clear();   // kaynak taraması: tarama sırasında vokal duyulmaz
+    if (silentNow()) for (int c = 0; c < mainCh; ++c) buffer.clear (c, 0, n);   // kaynak taraması: tarama sırasında vokal duyulmaz
 }
 
 juce::AudioProcessorEditor* MadenciProcessor::createEditor() { return new MadenciEditor (*this); }
 
+static void writeFx (juce::XmlElement& xml, TrackState& t)
+{
+    for (const auto& e : *t.getEffects())
+    {
+        auto* x = xml.createNewChildElement ("FX");
+        x->setAttribute ("type", e.type);
+        x->setAttribute ("start", e.start);
+        x->setAttribute ("length", e.length);
+        x->setAttribute ("p0", (double) e.p[0]);
+        x->setAttribute ("p1", (double) e.p[1]);
+        x->setAttribute ("div", e.div);
+        x->setAttribute ("mute", e.muted);
+    }
+}
+
+static std::vector<Effect> readFx (const juce::XmlElement& xml, int ver)
+{
+    std::vector<Effect> v;
+    for (auto* x : xml.getChildWithTagNameIterator ("FX"))
+    {
+        const int type = juce::jlimit (0, (int) NumFx - 1, x->getIntAttribute ("type"));
+        const auto& fi = fxInfo (type);
+        Effect e = makeEffect (type, x->getDoubleAttribute ("start"));
+        e.length = juce::jlimit (0.05, fi.maxLen, x->getDoubleAttribute ("length", e.length));
+        e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x->getDoubleAttribute ("p0", e.p[0]));
+        e.p[1] = juce::jlimit (fi.p[1].mn, fi.p[1].mx, (float) x->getDoubleAttribute ("p1", e.p[1]));
+        e.div = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("div", e.div));
+        e.muted = x->getBoolAttribute ("mute", false);
+        if (type == Stutter && ver < 2)   // eski stutter: p0 BPM'di, div 1/4-1/8-1/16 idi
+        {
+            static const int oldDiv[3] = { 1, 3, 5 };
+            e.p[0] = fi.p[0].def;
+            e.div = oldDiv[juce::jlimit (0, 2, x->getIntAttribute ("div", 1))];
+        }
+        v.push_back (e);
+    }
+    return v;
+}
+
 void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     juce::XmlElement xml ("MADENCI");
-    xml.setAttribute ("ver", 2);
+    xml.setAttribute ("ver", 3);
     xml.setAttribute ("name", state->name);
     xml.setAttribute ("midiOut", HostSeek::get().current());
     xml.setAttribute ("bpm", state->hostBpm.load());
@@ -380,16 +479,20 @@ void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
     for (size_t i = 0; i < list->size(); ++i)
         if ((*list)[i].id == state->ui.selId && state->ui.selTrack.lock() == state) sel = (int) i;
     xml.setAttribute ("sel", sel);
-    for (const auto& e : *list)
+    writeFx (xml, *state);
+
+    for (int i = 1; i <= kAux; ++i)   // bus girişi lane'leri: etkin olanlar ya da efekti olanlar saklanır
     {
-        auto* x = xml.createNewChildElement ("FX");
-        x->setAttribute ("type", e.type);
-        x->setAttribute ("start", e.start);
-        x->setAttribute ("length", e.length);
-        x->setAttribute ("p0", (double) e.p[0]);
-        x->setAttribute ("p1", (double) e.p[1]);
-        x->setAttribute ("div", e.div);
-        x->setAttribute ("mute", e.muted);
+        auto& st = *lanes[i]->state;
+        if (! lanes[i]->active && st.getEffects()->empty()) continue;
+        auto* x = xml.createNewChildElement ("LANE");
+        x->setAttribute ("idx", i);
+        x->setAttribute ("name", st.name);
+        {
+            const juce::ScopedLock l (workLock);
+            x->setAttribute ("trackId", st.trackId);
+        }
+        writeFx (*x, st);
     }
     copyXmlToBinary (xml, dest);
 }
@@ -408,42 +511,34 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
         if (m.isNotEmpty()) HostSeek::get().open (m);
     }
 
-    auto id = xml->getStringAttribute ("trackId");
-    if (id.isNotEmpty())
+    auto restoreId = [this] (TrackState& t, juce::String id)
     {
+        if (id.isEmpty()) return;
         const juce::ScopedLock l (workLock);
-        loadCache (*state, id);   // waveform + kaynak ses geri gelir, hazırlıklar worker tarafından yeniden üretilir
-        for (auto& t : Registry::get().list())
-            if (t != state && t->trackId == id) { id = {}; state->dirty = true; break; }   // kopyalanmış track: kendi yeni id'siyle kaydedilir
-        if (id.isNotEmpty()) state->trackId = id;
-    }
+        loadCache (t, id);   // waveform + kaynak ses geri gelir, hazırlıklar worker tarafından yeniden üretilir
+        for (auto& o : Registry::get().list (true))
+            if (o.get() != &t && o->trackId == id) { t.dirty = true; return; }   // kopyalanmış track: kendi yeni id'siyle kaydedilir
+        t.trackId = id;
+    };
+    restoreId (*state, xml->getStringAttribute ("trackId"));
 
-    std::vector<Effect> v;
-    for (auto* x : xml->getChildWithTagNameIterator ("FX"))
-    {
-        const int type = juce::jlimit (0, (int) NumFx - 1, x->getIntAttribute ("type"));
-        const auto& fi = fxInfo (type);
-        Effect e = makeEffect (type, x->getDoubleAttribute ("start"));
-        e.length = juce::jlimit (0.05, fi.maxLen, x->getDoubleAttribute ("length", e.length));
-        e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x->getDoubleAttribute ("p0", e.p[0]));
-        e.p[1] = juce::jlimit (fi.p[1].mn, fi.p[1].mx, (float) x->getDoubleAttribute ("p1", e.p[1]));
-        e.div = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("div", e.div));
-        e.muted = x->getBoolAttribute ("mute", false);
-        if (type == Stutter && ver < 2)   // eski stutter: p0 BPM'di, div 1/4-1/8-1/16 idi
-        {
-            static const int oldDiv[3] = { 1, 3, 5 };
-            e.p[0] = fi.p[0].def;
-            e.div = oldDiv[juce::jlimit (0, 2, x->getIntAttribute ("div", 1))];
-        }
-        v.push_back (e);
-    }
-
+    auto v = readFx (*xml, ver);
     const int sel = xml->getIntAttribute ("sel", -1);
     state->ui.viewStart = juce::jmax (0.0, xml->getDoubleAttribute ("view", 0.0));
     state->ui.pps = juce::jlimit (2.0, 1500.0, xml->getDoubleAttribute ("pps", 80.0));
     state->ui.selTrack = state;
     state->ui.selId = sel >= 0 && sel < (int) v.size() ? v[(size_t) sel].id : -1;
     state->setEffects (std::move (v));
+
+    for (auto* x : xml->getChildWithTagNameIterator ("LANE"))
+    {
+        const int i = x->getIntAttribute ("idx");
+        if (i < 1 || i > kAux) continue;
+        auto& st = *lanes[i]->state;
+        st.name = x->getStringAttribute ("name", st.name);
+        restoreId (st, x->getStringAttribute ("trackId"));
+        st.setEffects (readFx (*x, ver));
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MadenciProcessor(); }

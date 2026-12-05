@@ -32,6 +32,8 @@ struct PitchShifter
     }
 };
 
+constexpr int kAux = 8;   // bus desteği: her biri ayrı lane olan ek (sidechain) girişler
+
 class MadenciProcessor : public juce::AudioProcessor
 {
 public:
@@ -59,9 +61,10 @@ public:
     void setStateInformation (const void*, int) override;
 
     std::shared_ptr<TrackState> state;
+    static BusesProperties makeBuses();
 
     // Test / araç: worker'ı beklemeden hazırlıkları şimdi üret (workLock altında)
-    void refreshNow() { const juce::ScopedLock l (workLock); refreshPreps(); }
+    void refreshNow() { const juce::ScopedLock l (workLock); for (auto& L : lanes) refreshPreps (*L); }
 
 private:
     // Reverse reverb swell'i ve stutter tekrarları arka plan thread'inde, track'in önbelleğindeki (diske de yazılan) kaynak sesten
@@ -87,33 +90,43 @@ private:
     };
     struct Play { const Prep* p; float gain; };
 
+    // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
+    // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
+    struct Lane
+    {
+        std::shared_ptr<TrackState> state;
+        std::shared_ptr<const std::vector<Effect>> fx;
+        PitchShifter ps[2];
+        int thickId = -1;
+        std::vector<Play> plays;
+        juce::SpinLock swLock;
+        std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;
+        std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
+        std::atomic<int> refreshTick { 0 };
+        int lastTick = 0;
+        juce::int64 curBucket = -1;
+        float curPeak = 0.f;
+        int firstCh = 0, nCh = 0;
+        std::atomic<bool> active { false };
+    };
+    std::unique_ptr<Lane> lanes[1 + kAux];
+
     double sr = 44100.0, bpmHost = 0.0;
-    juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0, curBucket = -1;
-    float curPeak = 0.f;
+    juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0;
     bool hasExpected = false;
     int clickLeft = 0, clickLen = 1;
 
-    std::shared_ptr<const std::vector<Effect>> fx;
-    PitchShifter ps[2];
-    int thickId = -1;
-    std::vector<Play> plays;
-
-    juce::SpinLock swLock;
-    std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;
-    std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
     juce::CriticalSection workLock;                         // sr / önbellek: worker ile prepareToPlay / setState arasında
-    std::atomic<int> refreshTick { 0 };
     std::atomic<juce::uint32> lastPlayMs { 0 };
     std::atomic<juce::int64> playPos { 0 };
-    int lastTick = 0;
     Worker worker { *this };
 
     Key keyOf (const Effect&, double bpm) const;
     void resetDsp();
     void work (juce::Thread&);
-    void refreshPreps();
-    std::shared_ptr<const Prep> renderSwell (const Effect&, const Key&);
-    std::shared_ptr<const Prep> renderStutter (const Effect&, const Key&);
+    void refreshPreps (Lane&);
+    std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&);
+    std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
 };
