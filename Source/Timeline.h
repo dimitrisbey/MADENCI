@@ -215,14 +215,25 @@ public:
     void togglePlay()
     {
         if (! HostSeek::get().isOpen()) { noSeek(); return; }
+        if (playArmed) { playArmed = false; return; }   // Play seek'i beklerken tekrar basıldı: iptal (ikinci Play değil)
         cancelJob(); aud = false;
         if (ownTrack->isPlaying()) { HostSeek::get().stop(); return; }
         if (Settings::get().autoPrime)
         {
             auto q = missingRanges (nullptr, true);
-            if (! q.empty()) { afterJob = [] { HostSeek::get().play(); }; runJob (std::move (q)); if (jobOn) return; afterJob = nullptr; }
+            if (! q.empty()) { afterJob = [this] { startPlay(); }; runJob (std::move (q)); if (jobOn) return; afterJob = nullptr; }
         }
-        HostSeek::get().play();
+        startPlay();
+    }
+
+    // Boşluk (editörün neresinde odak olursa olsun, ya da Windows host kancasından). Tuş tekrarı ve kısa sürede ikinci tetik tek Play/Stop sayılır.
+    bool handleSpace()
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        const bool fresh = ! spaceDown && now - lastSpaceMs >= 150;
+        spaceDown = true; lastSpaceMs = now;   // tuş basılı kaldıkça tekrarlar da süreyi uzatır
+        if (fresh) togglePlay();
+        return true;
     }
 
     // Seçili efektin etrafını (efektten önceki kısım dahil) çalar; döngü açıksa durmadan tekrarlar
@@ -577,7 +588,7 @@ public:
         {
             const auto now = juce::Time::getMillisecondCounter();
             if (now - lastScrubMs >= 40) { lastScrubMs = now; seekTo (xToTime (e.x)); }
-            else { pendingT = juce::jmax (0.0, xToTime (e.x)); pendingValid = true; }
+            else { pendingT = juce::jmax (0.0, xToTime (e.x)); pendingValid = true; pendingMs = juce::Time::getMillisecondCounter(); }
             return;
         }
         if (panning)
@@ -704,7 +715,7 @@ public:
         if (k == juce::KeyPress::escapeKey) { pop.close(); return true; }
         if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelected(); return true; }
         if (k == juce::KeyPress ('a', juce::ModifierKeys::commandModifier, 0)) { selectAll(); return true; }
-        if (k == juce::KeyPress::spaceKey) { togglePlay(); return true; }
+        if (k == juce::KeyPress::spaceKey) return handleSpace();
         if (k == juce::KeyPress::homeKey) { seekTo (0.0); return true; }
         return false;
     }
@@ -748,7 +759,9 @@ private:
     bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false;
     double pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     double clock = 0.0, clkOff = 0.0, clkWall = 0.0, clkPt = 0.0;
-    juce::uint32 lastScrubMs = 0, lastEditMs = 0, audStart = 0, cool = 0;
+    juce::uint32 lastScrubMs = 0, lastEditMs = 0, audStart = 0, cool = 0, pendingMs = 0, playDeadline = 0, lastSpaceMs = 0;
+    bool playArmed = false, spaceDown = false;   // playArmed: Play, host Locate'i uygulayana kadar bekliyor
+    double lastHostT = 0.0;
     Job job;
     struct Tried { juce::int64 stamp = 0; int n = 0; };
     std::map<int, Tried> tried;   // otomatik taramada aynı efekt durumu en çok 2 kez (oynatırken 3 kez) denenir
@@ -759,8 +772,20 @@ private:
     void rawSeek (double t)
     {
         t = juce::jmax (0.0, t);
-        pendingT = t; pendingValid = true; pendingSnap = ownTrack->playTime.load();
+        pendingT = t; pendingValid = true; pendingSnap = ownTrack->playTime.load(); pendingMs = juce::Time::getMillisecondCounter();
         if (! HostSeek::get().locate (t)) noSeek();
+    }
+
+    // MMC Locate host'ta asenkron uygulanır: hemen Play yollarsak host eski konumdan başlar. Host durmuşken konum bildiriyorsa
+    // (stopMs taze) Play, host hedefe varınca (en çok 200 ms) gider; bildirmiyorsa eskisi gibi hemen. Hepsi message thread'de, bekleme timer ile (bloklamaz).
+    // shortcut: host Locate'i hiç uygulamazsa 200 ms sonra yine de Play gider (yeniden Locate denenmez), gerekirse timeout'ta bir kez daha locate (pendingT) at.
+    bool atPending() const { return std::abs (ownTrack->playTime.load() - pendingT) < 0.05; }
+    void startPlay()
+    {
+        if (playArmed) return;   // çift tetik
+        const auto now = juce::Time::getMillisecondCounter();
+        if (! pendingValid || atPending() || now - ownTrack->stopMs.load() >= 300) { HostSeek::get().play(); return; }
+        playArmed = true; playDeadline = now + 200;
     }
 
     std::vector<std::shared_ptr<TrackState>> visibleTracks()
@@ -847,7 +872,7 @@ private:
         job.deadline = now + (juce::uint32) ((r.b - r.a + 5.0) * 1000.0);
         gSilentUntil = now + 2000;
         rawSeek (r.a);
-        HostSeek::get().play();
+        startPlay();
     }
 
     void stepJob (juce::uint32 now)
@@ -931,15 +956,26 @@ private:
             if (waitFn && now >= waitMin && (sourcesReady() || now > waitDeadline)) { auto f = std::move (waitFn); waitFn = nullptr; f(); }
             if (++tick % 3 == 0) autoPrime (now);
         }
-        if (pendingValid && ! scrubbing && ownTrack->playTime.load() != pendingSnap) pendingValid = false;   // host hareket etti
+        // Host Locate'i uyguladı (hedefe vardı) ya da bizden bağımsız başka yere gitti (DAW'da elle taşındı): artık host konumu gösterilir.
+        // Bu yön SADECE gösterimi günceller, MIDI göndermez: DAW -> plugin -> DAW döngüsü oluşamaz.
+        if (pendingValid && ! scrubbing)
+        {
+            const double pt = ownTrack->playTime.load();
+            if (atPending() || (pt != pendingSnap && now - pendingMs > 300)) pendingValid = false;
+        }
+        if (playArmed && (! pendingValid || atPending() || (juce::int32) (now - playDeadline) >= 0)) { playArmed = false; HostSeek::get().play(); }
+        if (spaceDown && ! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey)) spaceDown = false;
 
+        const double hp = ownTrack->playTime.load();
+        const bool hostMoved = ! pendingValid && ! scrubbing && hp != lastHostT;   // durmuşken DAW'da konum değişti
+        lastHostT = hp;
         const bool moving = ownTrack->isPlaying();
-        if (moving && ! panning && dragMode == 0)
+        if ((moving || hostMoved) && ! panning && dragMode == 0)
         {
             const double ph = shownTime(), vis = (getWidth() - headerW) / pps;
             if (ph > viewStart + vis * 0.95 || ph < viewStart) viewStart = juce::jmax (0.0, ph - vis * 0.1);
         }
-        if (moving || jobOn || pendingValid || animating || tick % 8 == 0) repaint();
+        if (moving || hostMoved || jobOn || pendingValid || animating || tick % 8 == 0) repaint();
     }
 
     //==============================================================
@@ -980,7 +1016,7 @@ private:
         Range r;
         if (! auditionRange (r)) return;
         rawSeek (r.a);
-        HostSeek::get().play();
+        startPlay();
         aud = true; audStart = juce::Time::getMillisecondCounter(); cool = audStart + 600;
     }
 

@@ -144,6 +144,12 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;   // timeline dışında (düğme, panel, boş alan) odak olsa da Boşluk transport'u çalıştırır
+
+   #if JUCE_WINDOWS
+    bool wantsSpace() const;                             // host klavye kancası için: odak bu editör penceresinde mi (ve bir metin kutusu değil mi)
+    void spaceFromHook() { timeline.handleSpace(); }
+   #endif
 
 private:
     MadenciProcessor& proc;

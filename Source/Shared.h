@@ -307,7 +307,8 @@ struct TrackState
     std::atomic<juce::Thread*> wake { nullptr };   // sahibi olan processor'ın worker'ı: efekt değişince uyandırılır
     std::atomic<bool> alive { true }, playing { false };
     std::atomic<juce::uint32> blockMs { 0 };   // son process çağrısı: host durunca process çağırmayabilir
-    std::atomic<double> playTime { 0.0 };      // son bloğun başlangıç konumu (sn)
+    std::atomic<juce::uint32> stopMs { 0 };    // host DURMUŞKEN konum bildiren son process çağrısı: yoksa host'un Locate'i uyguladığını doğrulayamayız
+    std::atomic<double> playTime { 0.0 };      // son bloğun başlangıç konumu (sn); host durmuşken de güncellenir (DAW'da elle taşınan konum plugin'e yansır)
     std::atomic<double> playWall { 0.0 };      // o bloğun işlendiği duvar saati (sn, hi-res)
     bool isPlaying() const { return playing.load() && juce::Time::getMillisecondCounter() - blockMs.load() < 300; }
 
@@ -461,11 +462,15 @@ public:
     juce::String current() const { const juce::ScopedLock l (cs); return cur; }
     bool isOpen() const { const juce::ScopedLock l (cs); return out != nullptr; }
 
+    // Sadece ÇIKIŞ portu açılır (giriş yok): kendi mesajımızı geri duymayız, DAW'dan plugin'e konum ise playhead'den okunur, MIDI ile değil.
     bool locate (double sec)
     {
         const juce::ScopedLock l (cs);
         if (out == nullptr) return false;
         sec = juce::jmax (0.0, sec);
+        const auto q = (juce::int64) (sec * 3000.0), now = (juce::int64) juce::Time::getMillisecondCounter();   // MMC çözünürlüğü: 1/30 sn * 1/100
+        if (q == lastQ && now - lastLocateMs < 50) return true;   // aynı konuma çift tetik (tuş + tık, JUCE + host kancası) tek Locate olur
+        lastQ = q; lastLocateMs = now;
         const int whole = (int) sec;
         const double fr = (sec - whole) * 30.0;              // 30 fps non-drop
         const int frames = (int) fr, sub = (int) ((fr - frames) * 100.0);
@@ -491,4 +496,5 @@ private:
     mutable juce::CriticalSection cs;
     std::unique_ptr<juce::MidiOutput> out;
     juce::String cur;
+    juce::int64 lastQ = -1, lastLocateMs = 0;
 };

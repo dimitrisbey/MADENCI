@@ -1,5 +1,14 @@
 #include "PluginEditor.h"
 #include <BinaryData.h>
+#include <algorithm>
+
+#if JUCE_WINDOWS
+void spaceHookAdd (MadenciEditor&);
+void spaceHookRemove (MadenciEditor&);
+#else
+inline void spaceHookAdd (MadenciEditor&) {}
+inline void spaceHookRemove (MadenciEditor&) {}
+#endif
 
 // Otomasyon: efekt sesinin başından sonuna 64 noktalı eğri (pan ya da seviye). Fareyle çiz, çift tık = sıfırla.
 // Pan: yukarı = sol, aşağı = sağ. Seviye: yukarı = yüksek, aşağı = sessiz, orta çizgi = ayarlı seviye.
@@ -108,6 +117,11 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     loopBtn.onClick = [this] { timeline.loopOn = loopBtn.getToggleState(); };
     for (auto* b : { &prevBtn, &playBtn, &loopBtn }) addAndMakeVisible (b);
 
+    // Boşluk her zaman transport'a gitsin: düğmeler odağı (ve Boşluk'la "tıklanmayı") kapmasın, odak editörde / timeline'da kalsın
+    setWantsKeyboardFocus (true);
+    for (auto* b : std::initializer_list<juce::Button*> { &prevBtn, &playBtn, &loopBtn, &scanBtn }) b->setWantsKeyboardFocus (false);
+    spaceHookAdd (*this);
+
     timeLabel.setFont (monoFont (16.f));
     timeLabel.setJustificationType (juce::Justification::centredLeft);
     addAndMakeVisible (timeLabel);
@@ -184,7 +198,12 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     setResizeLimits (980, 520, 2400, 1400);
 }
 
-MadenciEditor::~MadenciEditor() { stopTimer(); setLookAndFeel (nullptr); }
+MadenciEditor::~MadenciEditor() { spaceHookRemove (*this); stopTimer(); setLookAndFeel (nullptr); }
+
+bool MadenciEditor::keyPressed (const juce::KeyPress& k)
+{
+    return k == juce::KeyPress::spaceKey && timeline.handleSpace();   // metin kutusu Boşluk'u zaten kendi tüketir, buraya gelmez
+}
 
 void MadenciEditor::showToast (const juce::String& m)
 {
@@ -339,3 +358,59 @@ void MadenciEditor::resized()
     timeline.setBounds (a);
     panel.setArea (a);
 }
+
+#if JUCE_WINDOWS
+// FL Studio, wrapper'da "plugin tuşları host'tan önce işlesin" kapalıyken Boşluk'u plugin penceresine hiç iletmeden kendi transport'una çevirir
+// (DAW kendi konumundan oynatır). Thread düzeyinde WH_KEYBOARD kancası tuşu host'un mesaj işleyicilerinden ÖNCE görür:
+// odak bizim penceredeyken Boşluk'u biz alıp yutarız, başka pencerede odak varsa dokunmayız.
+// shortcut: host global (WH_KEYBOARD_LL) kanca kullanıyorsa onu geçemeyiz; o durumda wrapper'daki o seçenek açılmalı.
+#ifndef NOMINMAX
+ #define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace
+{
+    std::vector<MadenciEditor*> gHooked;   // sadece message thread (kanca da orada çalışır)
+    HHOOK gHook = nullptr;
+
+    LRESULT CALLBACK spaceHookProc (int code, WPARAM wp, LPARAM lp)
+    {
+        if (code == HC_ACTION && wp == VK_SPACE)
+            for (auto* e : gHooked)
+                if (e->wantsSpace())
+                {
+                    const bool up = (lp & (1u << 31)) != 0, repeat = (lp & (1u << 30)) != 0;
+                    if (! up && ! repeat)   // ilk basış; tekrar ve bırakma sadece yutulur
+                        juce::MessageManager::callAsync ([w = juce::Component::SafePointer<MadenciEditor> (e)] { if (w != nullptr) w->spaceFromHook(); });
+                    return 1;
+                }
+        return CallNextHookEx (nullptr, code, wp, lp);
+    }
+}
+
+bool MadenciEditor::wantsSpace() const
+{
+    if (dynamic_cast<juce::TextInputTarget*> (juce::Component::getCurrentlyFocusedComponent()) != nullptr) return false;   // yeniden adlandırma kutusu Boşluk'u kullanır
+    auto* peer = getPeer();
+    if (peer == nullptr) return false;
+    auto* me = (HWND) peer->getNativeHandle();
+    auto* f = GetFocus();
+    return f != nullptr && (f == me || IsChild (me, f));
+}
+
+void spaceHookAdd (MadenciEditor& e)
+{
+    gHooked.push_back (&e);
+    if (gHook == nullptr) gHook = SetWindowsHookExW (WH_KEYBOARD, spaceHookProc, nullptr, GetCurrentThreadId());
+}
+
+void spaceHookRemove (MadenciEditor& e)
+{
+    gHooked.erase (std::remove (gHooked.begin(), gHooked.end(), &e), gHooked.end());
+    if (gHooked.empty() && gHook != nullptr) { UnhookWindowsHookEx (gHook); gHook = nullptr; }
+}
+#endif

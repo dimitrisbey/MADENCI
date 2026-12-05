@@ -348,7 +348,13 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     if (! havePos) internalPos += n;
 
     for (auto& L : lanes) if (L->active) L->state->playing = playing;
-    if (! playing) { hasExpected = false; return; }   // durunca dry geçir
+    if (! playing)   // durunca dry geçir
+    {
+        if (havePos)   // yalnızca atomic yazma: DAW'ın durmuşken değişen konumunu UI görsün (audio thread'de kilit / ayırma yok)
+            for (auto& L : lanes) if (L->active) { L->state->playTime = (double) pos / sr; L->state->stopMs = nowMs; }
+        hasExpected = false;
+        return;
+    }
 
     lastPlayMs = juce::Time::getMillisecondCounter();
     if (! hasExpected || pos != expectedPos)   // seek / loop: yeni oynatma parçası
