@@ -25,6 +25,8 @@ juce_add_plugin(MADENCI
     COPY_PLUGIN_AFTER_BUILD FALSE
     VST3_CATEGORIES Fx)
 
+juce_add_binary_data(MadenciAssets SOURCES Assets/RussoOne.ttf)
+
 target_sources(MADENCI PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp)
@@ -39,5 +41,5 @@ if(MSVC)
 endif()
 
 target_link_libraries(MADENCI
-    PRIVATE juce::juce_audio_utils
+    PRIVATE juce::juce_audio_utils MadenciAssets
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)

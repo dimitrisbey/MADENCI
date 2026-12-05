@@ -53,6 +53,7 @@ struct Effect
     int fanDiv = 3;                     // FAN hızı: noteDef() indeksi
     float fanDepth = 1.f;               // 0 = etkisiz, 1 = tam kesik
     float pan[kPanN] = {};              // hepsi 0 = pan yok
+    double fadeIn = 0.0, fadeOut = 0.0; // saniye: efektin sesi başında / sonunda kuru sese doğrusal geçiş
 };
 
 inline bool hasPan (const Effect& e) { for (float v : e.pan) if (v != 0.f) return true; return false; }
@@ -300,6 +301,8 @@ inline void editEffect (const std::shared_ptr<TrackState>& t, int id, const std:
             fn (e);
             e.start = juce::jmax (0.0, e.start);
             e.length = juce::jlimit (0.05, fxInfo (e.type).maxLen, e.length);
+            e.fadeIn = juce::jlimit (0.0, e.length, e.fadeIn);
+            e.fadeOut = juce::jlimit (0.0, e.length - e.fadeIn, e.fadeOut);
             break;
         }
     t->setEffects (std::move (v));

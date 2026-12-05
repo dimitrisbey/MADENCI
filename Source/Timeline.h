@@ -97,9 +97,12 @@ private:
         }
         int nc = 0, np = 0;
         for (auto& it : items) (it.pill ? np : nc)++;
-        const float pad = 16.f, cw = 90.f, d = 50.f;
-        const float cwid = (float) nc * cw + 2.f * pad, ph = 30.f;
-        const float ch = pad + d + 22.f + (np > 0 ? 6.f + (float) np * (ph + 6.f) : 0.f) + (np > 0 ? 0.f : 0.f) + pad - 6.f;
+        constexpr int kCols = 3;   // daireler üçerli, alt alta
+        const int cols = juce::jmax (1, juce::jmin (kCols, nc)), crows = juce::jmax (1, (nc + kCols - 1) / kCols);
+        const float pad = 16.f, cw = 90.f, d = 50.f, rowH = d + 22.f, rowGap = 6.f;
+        const float cwid = (float) cols * cw + 2.f * pad, ph = 30.f;
+        const float circH = (float) crows * rowH + (float) (crows - 1) * rowGap;
+        const float ch = pad + circH + (np > 0 ? 6.f + (float) np * (ph + 6.f) : 0.f) + pad - 6.f;
         const float x = juce::jlimit (6.f, juce::jmax (6.f, W - cwid - 6.f), anchor.x + 14.f);
         const float y = juce::jlimit (6.f, juce::jmax (6.f, H - ch - 6.f), anchor.y - 12.f);
         cardR = { x, y, cwid, ch };
@@ -107,8 +110,12 @@ private:
         int ci = 0, pi = 0;
         for (size_t i = 0; i < items.size(); ++i)
         {
-            if (items[i].pill) rects[i] = { x + pad, y + pad + d + 22.f + 4.f + (float) pi++ * (ph + 6.f), cwid - 2.f * pad, ph };
-            else { const float cx = x + pad + ((float) ci++ + 0.5f) * cw; rects[i] = { cx - cw * 0.5f, y + pad, cw, d + 22.f }; }
+            if (items[i].pill) rects[i] = { x + pad, y + pad + circH + 4.f + (float) pi++ * (ph + 6.f), cwid - 2.f * pad, ph };
+            else
+            {
+                const int col = ci % kCols, row = ci / kCols; ++ci;
+                rects[i] = { x + pad + (float) col * cw, y + pad + (float) row * (rowH + rowGap), cw, rowH };
+            }
         }
     }
 
@@ -243,10 +250,13 @@ public:
         std::shared_ptr<TrackState> t; Effect e;
         if (getSelected (t, e)) runJob (missingRanges (&e));
     }
-    void scanView()        // görünen aralığı baştan sona oynatıp tüm vokalin waveform'unu ve kaynağını yakala
+    void scanView()        // hızlı tara: bilinen tüm waveform aralığı + görünen aralık. Duyulan yer baştan yazılır (silinen / kesilen sesin eski waveform'u gider)
     {
-        runJob ({ { juce::jmax (0.0, viewStart), viewStart + (getWidth() - headerW) / pps } });
+        auto q = knownRanges();
+        q.push_back ({ juce::jmax (0.0, viewStart), viewStart + (getWidth() - headerW) / pps });
+        runJob (mergeRanges (std::move (q)));
     }
+
 
     //==============================================================
     bool getSelected (std::shared_ptr<TrackState>& t, Effect& out) const
@@ -379,9 +389,10 @@ public:
                     g.fillRect (px - 14.f, 0.f, 28.f, (float) getHeight());
                 }
             }
-            g.setColour (Pal::head.withAlpha (0.14f));
+            const juce::Colour playhead (0xffd0d0d5);   // açık gri
+            g.setColour (playhead.withAlpha (0.14f));
             g.fillRect (px - 3.f, (float) rulerH, 6.f, (float) (getHeight() - rulerH));
-            g.setColour (Pal::head);
+            g.setColour (playhead);
             g.fillRect (px - 0.5f, 0.f, 1.f, (float) getHeight());
             g.fillRoundedRectangle (px - 5.f, 1.f, 10.f, 12.f, 3.f);
         }
@@ -508,13 +519,15 @@ public:
                 select (dragTrack, dragId);
             }
         }
-        const double dt = xToTime (e.x) - dragT0, os = origStart, ol = origLen;
+        const double xt = xToTime (e.x), dt = xt - dragT0, os = origStart, ol = origLen;
         const int mode = dragMode;
-        modify (dragTrack, dragId, [mode, os, ol, dt] (Effect& f)
+        modify (dragTrack, dragId, [mode, os, ol, dt, xt] (Effect& f)
         {
             if (mode == 1) f.start = os + dt;
             else if (mode == 2) { const double ns = juce::jlimit (0.0, os + ol - 0.05, os + dt); f.start = ns; f.length = os + ol - ns; }
-            else f.length = ol + dt;
+            else if (mode == 3) f.length = ol + dt;
+            else if (mode == 5) { f.fadeIn = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeOut), xt - f.start); if (f.fadeIn < 0.02) f.fadeIn = 0.0; }          // sol üst köşe: fade-in
+            else if (mode == 6) { f.fadeOut = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeIn), f.start + f.length - xt); if (f.fadeOut < 0.02) f.fadeOut = 0.0; }   // sağ üst köşe: fade-out
         });
     }
 
@@ -587,7 +600,7 @@ private:
     int& selId = ownTrack->ui.selId;
     double& viewStart = ownTrack->ui.viewStart;
     double& pps = ownTrack->ui.pps;
-    int dragId = -1, dragMode = 0, panX0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası
+    int dragId = -1, dragMode = 0, panX0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası, 5 fade-in, 6 fade-out
     bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false;
     double pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     double clock = 0.0, clkOff = 0.0, clkWall = 0.0, clkPt = 0.0;
@@ -632,6 +645,11 @@ private:
                 tried[e.id] = stamp ^ (juce::int64) (reinterpret_cast<std::uintptr_t> (t.get()) >> 4);
                 v.push_back ({ juce::jmax (0.0, e.start - 0.25), e.start + n + 0.1 });   // host'un yerleşmesi için payla
             }
+        return mergeRanges (std::move (v));
+    }
+
+    static std::vector<Range> mergeRanges (std::vector<Range> v)
+    {
         std::sort (v.begin(), v.end(), [] (const Range& x, const Range& y) { return x.a < y.a; });
         std::vector<Range> m;
         for (auto& r : v)
@@ -640,6 +658,21 @@ private:
             else m.push_back (r);
         }
         return m;
+    }
+
+    // Tüm track'lerde daha önce duyulmuş waveform'un ilk..son aralığı (+ sondan pay: kısalan parçanın artığı da silinsin)
+    std::vector<Range> knownRanges()
+    {
+        int lo = TrackState::kBuckets, hi = -1;
+        for (auto& t : visibleTracks())
+        {
+            int b = 0, c = TrackState::kBuckets - 1;
+            while (b <= c && t->peaks[(size_t) b].load (std::memory_order_relaxed) < 0.f) ++b;
+            while (c >= b && t->peaks[(size_t) c].load (std::memory_order_relaxed) < 0.f) --c;
+            if (b <= c) { lo = juce::jmin (lo, b); hi = juce::jmax (hi, c); }
+        }
+        if (hi < 0) return {};
+        return { { juce::jmax (0.0, (double) lo / TrackState::kPerSec - 0.25), (double) hi / TrackState::kPerSec + 1.0 } };
     }
 
     void runJob (std::vector<Range> q)
@@ -754,19 +787,36 @@ private:
     // Çizim
 
     // üst üste binen efektler ayrı satırlara dizilir
-    static int layoutRows (const std::vector<Effect>& v, std::vector<int>& rowOf)
+    // rowsOf: efektin bulunduğu çakışma kümesinin satır sayısı (tek başına duran efekt = 1, tam yükseklik)
+    static void layoutRows (const std::vector<Effect>& v, std::vector<int>& rowOf, std::vector<int>& rowsOf)
     {
-        std::vector<double> rowEnd;
         rowOf.assign (v.size(), 0);
-        for (size_t i = 0; i < v.size(); ++i)
+        rowsOf.assign (v.size(), 1);
+        std::vector<size_t> idx (v.size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+        std::stable_sort (idx.begin(), idx.end(), [&] (size_t a, size_t b) { return v[a].start < v[b].start; });
+
+        std::vector<double> rowEnd;
+        std::vector<size_t> cluster;
+        double clusterEnd = 0.0;
+        auto flush = [&]
         {
+            for (auto k : cluster) rowsOf[k] = (int) rowEnd.size();
+            cluster.clear(); rowEnd.clear();
+        };
+        for (auto i : idx)
+        {
+            if (! cluster.empty() && v[i].start >= clusterEnd) flush();   // önceki kümeyle çakışmıyor: yeni küme
             size_t r = 0;
             while (r < rowEnd.size() && rowEnd[r] > v[i].start) ++r;
             if (r == rowEnd.size()) rowEnd.push_back (0.0);
-            rowEnd[r] = v[i].start + v[i].length;
+            const double end = v[i].start + v[i].length;
+            rowEnd[r] = end;
             rowOf[i] = (int) r;
+            clusterEnd = cluster.empty() ? end : juce::jmax (clusterEnd, end);
+            cluster.push_back (i);
         }
-        return (int) rowEnd.size();
+        flush();
     }
 
     juce::Rectangle<float> bubbleRect (const Effect& e, int laneY, int lh, int row, int rows) const
@@ -787,13 +837,17 @@ private:
 
         h.track = tracks[(size_t) lane];
         auto fx = h.track->getEffects();
-        std::vector<int> rowOf;
-        const int rows = layoutRows (*fx, rowOf);
+        std::vector<int> rowOf, rowsOf;
+        layoutRows (*fx, rowOf, rowsOf);
+        const auto pf = p.toFloat();
         for (int i = (int) fx->size() - 1; i >= 0; --i)
         {
             const auto& e = (*fx)[(size_t) i];
-            const auto r = bubbleRect (e, rulerH + lane * lh, lh, rowOf[(size_t) i], rows);
-            if (r.contains ((float) p.x, (float) p.y))
+            const auto r = bubbleRect (e, rulerH + lane * lh, lh, rowOf[(size_t) i], rowsOf[(size_t) i]);
+            const bool canFade = r.getWidth() >= 30.f && r.getHeight() >= 18.f;
+            if (canFade && pf.getDistanceFrom ({ r.getX() + (float) (e.fadeIn * pps), r.getY() }) <= 9.f) { h.id = e.id; h.part = 5; break; }
+            if (canFade && pf.getDistanceFrom ({ r.getRight() - (float) (e.fadeOut * pps), r.getY() }) <= 9.f) { h.id = e.id; h.part = 6; break; }
+            if (r.contains (pf))
             {
                 h.id = e.id; h.part = 1;
                 if (p.x <= r.getX() + 7) h.part = 2;
@@ -1011,15 +1065,15 @@ private:
         drawWave (g, *tr, r, Pal::wave);
 
         // efektler
-        std::vector<int> rowOf;
-        const int rows = layoutRows (*fx, rowOf);
+        std::vector<int> rowOf, rowsOf;
+        layoutRows (*fx, rowOf, rowsOf);
         const double bpm = effBpm (tr->hostBpm);
         const juce::Colour m1 (0xff7c7c82), m2 (0xff4a4a4f);
         for (size_t i = 0; i < fx->size(); ++i)
         {
             const auto& e = (*fx)[i];
             const auto c1 = e.muted ? m1 : fxC1 (e.type), c2 = e.muted ? m2 : fxC2 (e.type);
-            const auto b = bubbleRect (e, r.getY(), r.getHeight(), rowOf[i], rows);
+            const auto b = bubbleRect (e, r.getY(), r.getHeight(), rowOf[i], rowsOf[i]);
             const bool sel = e.id == selId && tr == selTrack.lock();
             const bool needs = e.type == ReverseReverb || e.type == Stutter;
             const bool ready = ! needs || tr->isReady (e.id);
@@ -1058,6 +1112,33 @@ private:
             g.fillPath (bp);
             g.setColour (sel ? juce::Colours::white : c1.withAlpha (0.85f * al));
             g.strokePath (bp, juce::PathStrokeType (sel ? 1.8f : 1.2f));
+
+            // fade-in / fade-out: köşeden sürüklenir; gölgeli üçgen + çizgi, ucunda tutamaç
+            const bool canFade = b.getWidth() >= 30.f && b.getHeight() >= 18.f;
+            const float fw1 = (float) (e.fadeIn * pps), fw2 = (float) (e.fadeOut * pps);
+            if (fw1 > 0.f || fw2 > 0.f)
+            {
+                juce::Graphics::ScopedSaveState fs (g);
+                g.reduceClipRegion (bp, {});
+                if (fw1 > 0.f)
+                {
+                    juce::Path t; t.addTriangle (b.getX(), b.getY(), b.getX() + fw1, b.getY(), b.getX(), b.getBottom());
+                    g.setColour (juce::Colours::black.withAlpha (0.38f * al)); g.fillPath (t);
+                    g.setColour (juce::Colours::white.withAlpha (0.75f * al)); g.drawLine (b.getX(), b.getBottom(), b.getX() + fw1, b.getY(), 1.3f);
+                }
+                if (fw2 > 0.f)
+                {
+                    juce::Path t; t.addTriangle (b.getRight() - fw2, b.getY(), b.getRight(), b.getY(), b.getRight(), b.getBottom());
+                    g.setColour (juce::Colours::black.withAlpha (0.38f * al)); g.fillPath (t);
+                    g.setColour (juce::Colours::white.withAlpha (0.75f * al)); g.drawLine (b.getRight() - fw2, b.getY(), b.getRight(), b.getBottom(), 1.3f);
+                }
+            }
+            if (canFade && (sel || fw1 > 0.f || fw2 > 0.f))
+            {
+                g.setColour (juce::Colours::white.withAlpha (sel ? 0.95f : 0.7f));
+                g.fillEllipse (b.getX() + fw1 - 3.5f, b.getY() - 3.5f, 7.f, 7.f);
+                g.fillEllipse (b.getRight() - fw2 - 3.5f, b.getY() - 3.5f, 7.f, 7.f);
+            }
 
             if (b.getWidth() > 46.f)
             {

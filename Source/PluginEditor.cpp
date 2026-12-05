@@ -1,50 +1,5 @@
 #include "PluginEditor.h"
-
-// Senkron kalibrasyonu: çalarken her saniyede bir tık + imleç parlaması; ikisi aynı anda görünene kadar ayarla
-struct SyncPanel : juce::Component
-{
-    std::shared_ptr<TrackState> st;
-    juce::Slider slider;
-    juce::ToggleButton calib { "Kalibrasyon tıkı" };
-    juce::Label help;
-
-    explicit SyncPanel (std::shared_ptr<TrackState> s) : st (std::move (s))
-    {
-        slider.setSliderStyle (juce::Slider::LinearHorizontal);
-        slider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 70, 22);
-        slider.setRange (0.0, 500.0, 1.0);
-        slider.setTextValueSuffix (" ms");
-        slider.setValue (Settings::get().syncMs.load(), juce::dontSendNotification);
-        slider.onValueChange = [this] { Settings::get().syncMs = slider.getValue(); };
-        slider.onDragEnd = [] { Settings::get().save(); };
-        addAndMakeVisible (slider);
-
-        calib.setButtonText (TR ("Kalibrasyon tıkı"));
-        calib.setToggleState (st->calib.load(), juce::dontSendNotification);
-        calib.onClick = [this] { st->calib = calib.getToggleState(); };
-        addAndMakeVisible (calib);
-
-        help.setFont (uiFont (12.f));
-        help.setColour (juce::Label::textColourId, Pal::dim);
-        help.setJustificationType (juce::Justification::topLeft);
-        help.setText (TR ("Önce parçayı oynat, sonra tıkı aç. Her saniyede bir tık sesi gelir ve imleç sarı parlar. "
-                          "Parlama sesten ÖNCE görünüyorsa değeri artır, sonra görünüyorsa azalt. Ayar tüm MADENCI pencerelerinde ortaktır."),
-                      juce::dontSendNotification);
-        addAndMakeVisible (help);
-        setSize (340, 150);
-    }
-    ~SyncPanel() override { st->calib = false; }
-
-    void resized() override
-    {
-        auto a = getLocalBounds().reduced (16, 14);
-        slider.setBounds (a.removeFromTop (26));
-        a.removeFromTop (6);
-        calib.setBounds (a.removeFromTop (24));
-        a.removeFromTop (6);
-        help.setBounds (a);
-    }
-};
+#include <BinaryData.h>
 
 // PANBOIII: efekt sesinin başından sonuna pan eğrisi. Fareyle çiz, çift tık = sıfırla (merkez). Yukarı = sağ, aşağı = sol.
 struct PanEditor : juce::Component
@@ -127,33 +82,14 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     : AudioProcessorEditor (&p), proc (p), timeline (p.state)
 {
     setLookAndFeel (&look);
-    HostSeek::get().restoreLast();   // son seçilen MIDI çıkışı yeni instance'ta da açık gelsin
-    addAndMakeVisible (timeline);
-
-    nameBox.setText (proc.state->name, false);
-    nameBox.setIndents (10, 6);
-    nameBox.setFont (uiFont (13.f));
-    nameBox.onTextChange = [this] { proc.state->name = nameBox.getText(); };
-    addAndMakeVisible (nameBox);
-
-    // MIDI çıkışı (loopMIDI): host'a konum / oynat / durdur komutları MMC ile gider
-    seekBox.addItem (TR ("MIDI: kapalı"), 1);
-    int id = 2;
-    for (auto& d : HostSeek::get().devices()) seekBox.addItem (TR ("MIDI → ") + d, id++);
-    {
-        const auto cur = HostSeek::get().current();
-        seekBox.setSelectedId (1, juce::dontSendNotification);
-        for (int i = 0; i < seekBox.getNumItems(); ++i)
-            if (cur.isNotEmpty() && seekBox.getItemText (i).endsWith (cur)) seekBox.setSelectedItemIndex (i, juce::dontSendNotification);
+    {   // loopMIDI portu otomatik seçilir; bulunamazsa son kullanılan çıkış
+        auto& hs = HostSeek::get();
+        if (! hs.isOpen())
+            for (auto& d : hs.devices())
+                if (d.containsIgnoreCase ("loopMIDI") && hs.open (d)) break;
+        hs.restoreLast();
     }
-    seekBox.onChange = [this]
-    {
-        const int i = seekBox.getSelectedItemIndex();
-        if (seekBox.getSelectedId() == 1) { HostSeek::get().open ({}); return; }
-        const auto name = seekBox.getItemText (i).fromFirstOccurrenceOf (TR ("MIDI → "), false, false);
-        if (! HostSeek::get().open (name)) { showToast (TR ("Çıkış açılamadı.")); seekBox.setSelectedId (1, juce::dontSendNotification); }
-    };
-    addAndMakeVisible (seekBox);
+    addAndMakeVisible (timeline);
 
     // transport
     prevBtn.icon = Icon::prev();  prevBtn.setTooltip (TR ("Başa dön (Home)"));
@@ -170,14 +106,10 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     addAndMakeVisible (timeLabel);
 
     scanBtn.setButtonText (TR ("Tara"));
-    scanBtn.setTooltip (TR ("Görünen aralığı baştan sona oynatıp tüm vokalin waveform'unu önceden çıkarır"));
+    scanBtn.setTooltip (TR ("Bilinen tüm aralığı + görünen aralığı vokal duyulmadan baştan tarar; değişen / silinen yerlerin waveform'u güncellenir"));
     scanBtn.getProperties().set ("primary", true);
     scanBtn.onClick = [this] { if (timeline.busy()) timeline.cancelJob(); else timeline.scanView(); };
     addAndMakeVisible (scanBtn);
-
-    syncBtn.setTooltip (TR ("İmleç / ses senkronu"));
-    syncBtn.onClick = [this] { openSync(); };
-    addAndMakeVisible (syncBtn);
 
     // efekt kontrolleri (sağdan kayan kart)
     addChildComponent (panel);
@@ -208,7 +140,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     status.setFont (uiFont (12.f));
 
     timeline.onSelectionChanged = [this] { refreshPanel(); };
-    timeline.onNoSeekOutput = [this] { showToast (TR ("Sağ üstten MIDI çıkışını seç (loopMIDI portu + Studio One MMC).")); };
+    timeline.onNoSeekOutput = [this] { showToast (TR ("loopMIDI portu bulunamadı. loopMIDI'yi başlatıp pencereyi yeniden aç.")); };
     refreshPanel();
     timerCallback();
     startTimerHz (15);
@@ -219,12 +151,6 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
 }
 
 MadenciEditor::~MadenciEditor() { stopTimer(); setLookAndFeel (nullptr); }
-
-void MadenciEditor::openSync()
-{
-    auto panel = std::make_unique<SyncPanel> (proc.state);
-    juce::CallOutBox::launchAsynchronously (std::move (panel), syncBtn.getScreenBounds(), nullptr);
-}
 
 void MadenciEditor::showToast (const juce::String& m)
 {
@@ -298,11 +224,10 @@ void MadenciEditor::syncValues()
 void MadenciEditor::timerCallback()
 {
     syncValues();
-    if (! nameBox.hasKeyboardFocus (true) && nameBox.getText() != proc.state->name) nameBox.setText (proc.state->name, false);   // host track adı geldiyse
 
     const double t = timeline.shownTime();
-    const int m = (int) (t / 60.0);
-    timeLabel.setText (juce::String (m) + ":" + juce::String::formatted ("%06.3f", t - m * 60.0), juce::dontSendNotification);
+    const int ts = (int) t;
+    timeLabel.setText (juce::String (ts / 60) + ":" + juce::String::formatted ("%02d", ts % 60), juce::dontSendNotification);
 
     const bool pl = timeline.isPlayingNow();
     if (pl != wasPlaying) { wasPlaying = pl; playBtn.icon = pl ? Icon::stop() : Icon::play(); playBtn.repaint(); }
@@ -314,7 +239,6 @@ void MadenciEditor::timerCallback()
     status.setColour (juce::Label::textColourId, busy ? Pal::accent.brighter (0.3f) : Pal::warn);
     status.setText (s, juce::dontSendNotification);
     scanBtn.setButtonText (busy ? TR ("Durdur") : TR ("Tara"));
-    syncBtn.setButtonText (TR ("Senkron ") + juce::String (juce::roundToInt (Settings::get().syncMs.load())) + " ms");
 }
 
 void MadenciEditor::paint (juce::Graphics& g)
@@ -326,17 +250,11 @@ void MadenciEditor::paint (juce::Graphics& g)
     g.setColour (Pal::line);
     g.drawHorizontalLine (barR.getBottom() - 1, 0.f, (float) getWidth());
 
-    // logo: yuvarlatılmış kare + "M" dağ silüeti
-    const auto lg = juce::Rectangle<float> (16.f, 15.f, 30.f, 30.f);
-    g.setGradientFill (juce::ColourGradient (Pal::accent.brighter (0.35f), lg.getX(), lg.getY(), Pal::accent.darker (0.35f), lg.getRight(), lg.getBottom(), false));
-    g.fillRoundedRectangle (lg, 9.f);
-    juce::Path m;
-    m.startNewSubPath (23.f, 37.f); m.lineTo (23.f, 24.f); m.lineTo (31.f, 32.f); m.lineTo (39.f, 24.f); m.lineTo (39.f, 37.f);
-    g.setColour (juce::Colours::white);
-    g.strokePath (m, juce::PathStrokeType (2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    g.setFont (uiFont (14.f, true).withExtraKerningFactor (0.2f));
-    g.drawText ("MADENCI", 56, 16, 100, 28, juce::Justification::centredLeft, false);
-
+    // logo: sadece yazı, gömülü Russo One fontu
+    static const juce::Typeface::Ptr tf = juce::Typeface::createSystemTypefaceFor (BinaryData::RussoOne_ttf, BinaryData::RussoOne_ttfSize);
+    g.setFont (juce::Font (juce::FontOptions (tf).withHeight (26.f)).withExtraKerningFactor (0.12f));
+    g.setGradientFill (juce::ColourGradient (juce::Colours::white, 18.f, 14.f, Pal::wave, 18.f, 42.f, false));
+    g.drawText ("MADENCI", 18, 12, 150, 32, juce::Justification::centredLeft, false);
 }
 
 void MadenciEditor::resized()
@@ -344,24 +262,18 @@ void MadenciEditor::resized()
     auto a = getLocalBounds();
     barR = a.removeFromTop (56);
     auto top = barR.reduced (16, 11);
-    top.removeFromLeft (150);
-    nameBox.setBounds (top.removeFromLeft (140));
-    top.removeFromLeft (24);
+    top.removeFromLeft (150 + 24);
     prevBtn.setBounds (top.removeFromLeft (34));
     top.removeFromLeft (4);
     playBtn.setBounds (top.removeFromLeft (38));
     top.removeFromLeft (4);
     loopBtn.setBounds (top.removeFromLeft (34));
     top.removeFromLeft (12);
-    timeLabel.setBounds (top.removeFromLeft (100));
+    timeLabel.setBounds (top.removeFromLeft (60));
 
-    seekBox.setBounds (top.removeFromRight (200));
-    top.removeFromRight (8);
-    syncBtn.setBounds (top.removeFromRight (118));
-    top.removeFromRight (8);
     scanBtn.setBounds (top.removeFromRight (70));
 
-    status.setBounds (566, 11, juce::jmax (0, getWidth() - 566 - 16 - 200 - 8 - 118 - 8 - 70 - 8), 34);
+    status.setBounds (376, 11, juce::jmax (0, getWidth() - 376 - 16 - 70 - 8), 34);
 
     timeline.setBounds (a);
     panel.setArea (a);

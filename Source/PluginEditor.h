@@ -155,9 +155,7 @@ private:
     juce::TooltipWindow tooltip { this, 450 };
     TimelineComponent timeline;
     FxPanel panel;
-    juce::TextEditor nameBox;
-    juce::ComboBox seekBox;
-    juce::TextButton scanBtn { "Tara" }, syncBtn;
+    juce::TextButton scanBtn { "Tara" };
     IconButton prevBtn, playBtn, loopBtn;
     juce::Label timeLabel, status;
     juce::Rectangle<int> barR;
@@ -170,7 +168,6 @@ private:
     void syncValues();
     void applyParam (int idx, float v);
     void showToast (const juce::String&);
-    void openSync();
     void openPan();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciEditor)

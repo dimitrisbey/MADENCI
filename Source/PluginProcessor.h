@@ -38,18 +38,28 @@ struct Mod
     const Effect* e = nullptr;
     double a = 0.0, len = 1.0, cyc = 1.0, edge = 0.0;   // cyc: FAN döngüsü (örnek), edge: kenar yumuşatma (döngü oranı)
     bool fan = false, pan = false;
+    double fiN = 0.0, foN = 0.0;   // fade-in / fade-out (örnek)
 
     static Mod make (const Effect& e, double a, double len, double bpm, double sr)
     {
         Mod m;
         m.e = &e; m.a = a; m.len = juce::jmax (1.0, len);
         m.fan = e.fan; m.pan = hasPan (e);
+        m.fiN = e.fadeIn * sr; m.foN = e.fadeOut * sr;
         m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
         m.edge = juce::jmin (0.25, 0.002 * sr / m.cyc);
         return m;
     }
     void apply (juce::int64 t, float* s) const
     {
+        if (fiN > 0.0 || foN > 0.0)
+        {
+            const double x = (double) t - a;
+            float g = 1.f;
+            if (fiN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, x / fiN);
+            if (foN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, (len - x) / foN);
+            s[0] *= g; s[1] *= g;
+        }
         if (fan) { const float g = fanGain (((double) t - a) / cyc, e->fanDepth, edge); s[0] *= g; s[1] *= g; }
         if (pan) { float gl, gr; panGains (e->pan, ((double) t - a) / len, gl, gr); s[0] *= gl; s[1] *= gr; }
     }

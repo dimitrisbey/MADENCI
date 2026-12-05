@@ -388,9 +388,15 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 const auto b = tin * TrackState::kPerSec / srI;
                 if (b < TrackState::kBuckets)
                 {
-                    if (b != L.curBucket) { L.curPeak = L.curBucket < 0 ? juce::jmax (0.f, st.peaks[(size_t) b].load (std::memory_order_relaxed)) : 0.f; L.curBucket = b; }
+                    if (b != L.curBucket)
+                    {
+                        const bool mid = L.curBucket < 0 && (tin * TrackState::kPerSec) % srI != 0;   // oynatma dilimin ortasında başladı: başı duyulmadı, eskiyi koru
+                        L.curPeak = mid ? juce::jmax (0.f, st.peaks[(size_t) b].load (std::memory_order_relaxed)) : 0.f;
+                        L.curBucket = b;
+                    }
                     L.curPeak = juce::jmax (L.curPeak, std::abs (in[0]), std::abs (in[1]));
-                    if (L.curPeak > kSilence) st.peaks[(size_t) b].store (L.curPeak, std::memory_order_relaxed);
+                    const float pv = L.curPeak > kSilence ? L.curPeak : -1.f;   // duyulan yer eskinin üzerine YAZILIR; artık sessizse waveform silinir
+                    if (st.peaks[(size_t) b].load (std::memory_order_relaxed) != pv) st.peaks[(size_t) b].store (pv, std::memory_order_relaxed);
                 }
                 st.putAudio (tin, 0.5f * (in[0] + in[1]));   // swell / stutter kaynağı + diske yazılacak önbellek
                 if ((tin & 255) == 255 && tin - runStart >= 255) st.markPage (tin);   // sayfa baştan sona bu oynatmada yazıldı
@@ -491,6 +497,8 @@ static void writeFx (juce::XmlElement& xml, TrackState& t)
         x->setAttribute ("fan", e.fan);
         x->setAttribute ("fdiv", e.fanDiv);
         x->setAttribute ("fdepth", (double) e.fanDepth);
+        x->setAttribute ("fin", e.fadeIn);
+        x->setAttribute ("fout", e.fadeOut);
         if (hasPan (e))
         {
             juce::StringArray pv;
@@ -517,6 +525,8 @@ static std::vector<Effect> readFx (const juce::XmlElement& xml, int ver)
         e.fan = type == Fan || x->getBoolAttribute ("fan", false);
         e.fanDiv = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("fdiv", e.fanDiv));
         e.fanDepth = juce::jlimit (0.f, 1.f, (float) x->getDoubleAttribute ("fdepth", e.fanDepth));
+        e.fadeIn = juce::jlimit (0.0, e.length, x->getDoubleAttribute ("fin", 0.0));
+        e.fadeOut = juce::jlimit (0.0, e.length - e.fadeIn, x->getDoubleAttribute ("fout", 0.0));
         const auto pv = juce::StringArray::fromTokens (x->getStringAttribute ("pan"), false);
         for (int i = 0; i < kPanN && i < pv.size(); ++i) e.pan[i] = juce::jlimit (-1.f, 1.f, pv[i].getFloatValue());
         if (type == Stutter && ver < 2)   // eski stutter: p0 BPM'di, div 1/4-1/8-1/16 idi
