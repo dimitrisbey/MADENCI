@@ -85,7 +85,6 @@ MadenciProcessor::MadenciProcessor()
 
 MadenciProcessor::~MadenciProcessor()
 {
-    HostSeek::get().unbind (getDocumentController());
     state->alive = false;
     worker.stopThread (3000);
     if (state->dirty.load()) saveCache (*state);
@@ -288,14 +287,14 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     bool endsHere = false;
     for (const auto& e : *fx)
     {
-        if (e.type != ReverseReverb && e.type != Stutter) continue;
+        if ((e.type != ReverseReverb && e.type != Stutter)) continue;
         const auto k = keyOf (e, bpm);
         const auto last = k.s + k.n - 1;
         if (k.n > 0 && last >= pos && last < pos + n) endsHere = true;   // kaynak şimdi çalındı -> blok sonunda yenile
         for (const auto& p : *swCur)
             if (p->id == e.id)
             {
-                if (p->key == k && plays.size() < plays.capacity()) plays.push_back ({ p.get(), e.p[1] });
+                if (! e.muted && p->key == k && plays.size() < plays.capacity()) plays.push_back ({ p.get(), e.p[1] });
                 break;
             }
     }
@@ -335,7 +334,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         bool tAct = false;
         for (const auto& e : *fx)
         {
-            if (e.type != Thick || tt < e.start || tt >= e.start + e.length) continue;
+            if (e.type != Thick || e.muted || tt < e.start || tt >= e.start + e.length) continue;
             tAct = true;
             if (e.id != thickId) { thickId = e.id; ps[0].reset(); ps[1].reset(); }
             const float ratio = std::pow (2.f, e.p[0] / 12.f);
@@ -368,6 +367,7 @@ void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
     juce::XmlElement xml ("MADENCI");
     xml.setAttribute ("ver", 2);
     xml.setAttribute ("name", state->name);
+    xml.setAttribute ("midiOut", HostSeek::get().current());
     xml.setAttribute ("bpm", state->hostBpm.load());
     {
         const juce::ScopedLock l (workLock);
@@ -389,6 +389,7 @@ void MadenciProcessor::getStateInformation (juce::MemoryBlock& dest)
         x->setAttribute ("p0", (double) e.p[0]);
         x->setAttribute ("p1", (double) e.p[1]);
         x->setAttribute ("div", e.div);
+        x->setAttribute ("mute", e.muted);
     }
     copyXmlToBinary (xml, dest);
 }
@@ -401,6 +402,11 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
     const int ver = xml->getIntAttribute ("ver", 1);
     state->name = xml->getStringAttribute ("name", state->name);
     if (state->hostBpm.load() <= 0.0) state->hostBpm = xml->getDoubleAttribute ("bpm", 0.0);
+    if (! HostSeek::get().isOpen())
+    {
+        const auto m = xml->getStringAttribute ("midiOut");
+        if (m.isNotEmpty()) HostSeek::get().open (m);
+    }
 
     auto id = xml->getStringAttribute ("trackId");
     if (id.isNotEmpty())
@@ -422,6 +428,7 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
         e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x->getDoubleAttribute ("p0", e.p[0]));
         e.p[1] = juce::jlimit (fi.p[1].mn, fi.p[1].mx, (float) x->getDoubleAttribute ("p1", e.p[1]));
         e.div = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("div", e.div));
+        e.muted = x->getBoolAttribute ("mute", false);
         if (type == Stutter && ver < 2)   // eski stutter: p0 BPM'di, div 1/4-1/8-1/16 idi
         {
             static const int oldDiv[3] = { 1, 3, 5 };
@@ -440,12 +447,3 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MadenciProcessor(); }
-
-// ARA2: ses işleme / analiz yok, doküman controller yalnızca host'un playback controller'ına erişim için; arşiv boş.
-struct MadenciARA : juce::ARADocumentControllerSpecialisation
-{
-    using ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
-    bool doRestoreObjectsFromStream (juce::ARAInputStream&, const juce::ARARestoreObjectsFilter*) override { return true; }
-    bool doStoreObjectsToStream (juce::ARAOutputStream&, const juce::ARAStoreObjectsFilter*) override { return true; }
-};
-const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory() { return juce::ARADocumentControllerSpecialisation::createARAFactory<MadenciARA>(); }

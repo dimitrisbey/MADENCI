@@ -3,21 +3,25 @@
 
 namespace Pal
 {
-    inline const juce::Colour bg     { 0xff0b0c10 };
-    inline const juce::Colour panel  { 0xff101116 };
-    inline const juce::Colour lane   { 0xff0e0f14 };
-    inline const juce::Colour card   { 0xff14161d };
-    inline const juce::Colour field  { 0xff1c1e27 };
-    inline const juce::Colour line   { 0xff22242d };
-    inline const juce::Colour text   { 0xffe9eaf0 };
-    inline const juce::Colour dim    { 0xff80838f };
-    inline const juce::Colour faint  { 0xff4b4e5a };
-    inline const juce::Colour accent { 0xff8b7cff };
-    inline const juce::Colour wave   { 0xff6ab0ff };
-    inline const juce::Colour head   { 0xffff5d73 };
-    inline const juce::Colour warn   { 0xffffc857 };
-    inline const juce::Colour ok     { 0xff4ade80 };
+    inline const juce::Colour bg     { 0xff151517 };
+    inline const juce::Colour panel  { 0xff1f1f21 };
+    inline const juce::Colour lane   { 0xff18181a };
+    inline const juce::Colour card   { 0xff2a2a2d };
+    inline const juce::Colour field  { 0xff353538 };
+    inline const juce::Colour line   { 0xff343437 };
+    inline const juce::Colour text   { 0xfff5f5f7 };
+    inline const juce::Colour dim    { 0xff98989f };
+    inline const juce::Colour faint  { 0xff5a5a5f };
+    inline const juce::Colour accent { 0xff0a84ff };
+    inline const juce::Colour wave   { 0xff64d2ff };
+    inline const juce::Colour head   { 0xffff453a };
+    inline const juce::Colour warn   { 0xffffd60a };
+    inline const juce::Colour ok     { 0xff32d74b };
 }
+
+// Efekt gradyanı: ana renkten, tonu hafif kaydırılmış ikinci renge
+inline juce::Colour fxC1 (int t) { return juce::Colour (fxInfo (t).colour).brighter (0.12f); }
+inline juce::Colour fxC2 (int t) { return juce::Colour (fxInfo (t).colour).withRotatedHue (0.09f).darker (0.12f); }
 
 inline juce::Font uiFont (float h, bool bold = false) { return juce::Font (juce::FontOptions (h, bold ? juce::Font::bold : juce::Font::plain)); }
 inline juce::Font monoFont (float h) { return juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), h, juce::Font::plain)); }
@@ -61,6 +65,34 @@ namespace Icon
         p.addPath (stroked (body, .09f));
         return p;
     }
+    inline juce::Path swell()
+    {
+        juce::Path p; const float h[] = { .18f, .30f, .46f, .64f, .86f };
+        for (int i = 0; i < 5; ++i) p.addRoundedRectangle (.12f + .16f * (float) i, .5f - h[i] * .5f, .10f, h[i], .05f);
+        return p;
+    }
+    inline juce::Path repeat()
+    {
+        juce::Path p;
+        for (int i = 0; i < 4; ++i) p.addRoundedRectangle (.14f + .20f * (float) i, .24f, .12f, .52f, .06f);
+        return p;
+    }
+    inline juce::Path layers()
+    {
+        juce::Path p;
+        for (float cy : { .34f, .66f })
+        {
+            juce::Path w;
+            for (int i = 0; i <= 24; ++i)
+            {
+                const float x = .10f + .80f * (float) i / 24.f, y = cy + .13f * std::sin ((float) i / 24.f * 9.4248f);
+                if (i == 0) w.startNewSubPath (x, y); else w.lineTo (x, y);
+            }
+            p.addPath (stroked (w, .09f));
+        }
+        return p;
+    }
+    inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : layers(); }
     inline juce::Path clock()
     {
         juce::Path c, h; c.addEllipse (.16f, .16f, .68f, .68f);

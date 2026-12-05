@@ -1,8 +1,6 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_devices/juce_audio_devices.h>
-#include <algorithm>
-#include <iterator>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -19,9 +17,9 @@ struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[2]; double d
 inline const FxInfo& fxInfo (int t)
 {
     static const FxInfo info[NumFx] = {
-        { "Reverse Reverb", 0xffa78bfa, { { "Oda", 0.1f, 1.0f, 0.7f, 0.01f },        { "Seviye", 0.0f, 1.5f, 0.8f, 0.01f } }, 0.6, 0.9 },
-        { "Stutter",        0xfff5b544, { { "Tekrar", 1.f, 16.f, 4.f, 1.f },         { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 0.35, 3.0 },
-        { "Kalın Ses",      0xff34d3c6, { { "Pitch (st)", -12.f, 0.f, -5.f, 0.1f },  { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 1.0, 600.0 }
+        { "Reverse Reverb", 0xffbf5af2, { { "Oda", 0.1f, 1.0f, 0.7f, 0.01f },        { "Seviye", 0.0f, 1.5f, 0.8f, 0.01f } }, 0.6, 0.9 },
+        { "Stutter",        0xffff9f0a, { { "Tekrar", 1.f, 16.f, 4.f, 1.f },         { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 0.35, 3.0 },
+        { "Kalın Ses",      0xff30d158, { { "Pitch (st)", -12.f, 0.f, -5.f, 0.1f },  { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 1.0, 600.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
 }
@@ -42,6 +40,7 @@ struct Effect
     double start = 0.0, length = 0.5;   // saniye, host timeline
     float p[2] = { 0.f, 0.f };
     int div = 3;                        // Stutter: noteDef() indeksi
+    bool muted = false;                 // susturulmuş efekt çalmaz, gri görünür
 };
 
 inline double effBpm (double host) { return host >= 20.0 ? host : 120.0; }   // host BPM vermiyorsa 120
@@ -68,7 +67,7 @@ inline double leadSeconds (const Effect& e, double bpm)
     return 0.0;
 }
 
-// Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir) ve ayarlar burada durur.
+// Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir), son MIDI çıkışı ve ayarlar burada durur.
 inline juce::File cacheDir()
 {
     return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("MADENCI");
@@ -77,7 +76,7 @@ inline juce::File cacheDir()
 // Tüm instance'lar için ortak ayarlar
 struct Settings
 {
-    std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı ARA ile kendiliğinden tara
+    std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı MMC ile kendiliğinden tara
     std::atomic<double> syncMs { 0.0 };     // imleç gecikmesi: ses cihazı + host tamponu kadar geriden gösterilir
     static Settings& get() { static Settings s; return s; }
     void save() const
@@ -277,27 +276,83 @@ private:
     int counter = 0;
 };
 
-// Host'u ARA2 HostPlaybackController ile yönetmek için: konum / oynat / durdur istekleri doğrudan host'a gider (MIDI / loopMIDI yok).
-// Eklenti, host'ta ses olayına ARA uzantısı olarak eklenince bağlanır; host playback controller vermiyorsa isOpen() false kalır.
-// Sadece ana (mesaj) thread'inden çağrılır: bind / unbind processor ömrüyle, istekler arayüz zamanlayıcısından.
+// Host'u MIDI Machine Control (MMC) ile yönetmek için: VST3 host'a konum / transport komutu veremez, MMC verir.
+// loopMIDI portu -> Studio One: Seçenekler > Harici Cihazlar > Ekle > PreSonus > MMC, "Receive From" = bu port.
+// Kullanılan komutlar: Locate (atla), Play, Stop. Hepsi plugin içinden: ruler'a tık, boşluk tuşu, otomatik kaynak taraması, döngü.
 class HostSeek
 {
 public:
     static HostSeek& get() { static HostSeek h; return h; }
 
-    void bind (ARA::PlugIn::DocumentController* dc) { if (dc != nullptr) bound.push_back (dc); }
-    void unbind (ARA::PlugIn::DocumentController* dc)
+    static juce::String virtualName() { return "MADENCI (sanal port)"; }
+
+    juce::StringArray devices() const
     {
-        const auto it = std::find (bound.rbegin(), bound.rend(), dc);   // aynı doküman birden çok instance'a bağlı olabilir
-        if (it != bound.rend()) bound.erase (std::next (it).base());
+        juce::StringArray a;
+       #if JUCE_MAC || JUCE_LINUX
+        a.add (virtualName());
+       #endif
+        for (auto& d : juce::MidiOutput::getAvailableDevices()) a.add (d.name);
+        return a;
     }
 
-    bool isOpen() { return pc() != nullptr; }
-    bool locate (double sec) { if (auto* p = pc()) { p->requestSetPlaybackPosition (juce::jmax (0.0, sec)); return true; } return false; }
-    bool play() { if (auto* p = pc()) { p->requestStartPlayback(); return true; } return false; }
-    bool stop() { if (auto* p = pc()) { p->requestStopPlayback(); return true; } return false; }
+    bool open (const juce::String& name)
+    {
+        const juce::ScopedLock l (cs);
+        out.reset(); cur = {};
+        cacheDir().createDirectory();
+        cacheDir().getChildFile ("port.txt").replaceWithText (name);   // son seçim yeni instance'larda da hatırlansın
+        if (name.isEmpty()) return true;
+        std::unique_ptr<juce::MidiOutput> o;
+       #if JUCE_MAC || JUCE_LINUX
+        if (name == virtualName()) o = juce::MidiOutput::createNewDevice ("MADENCI");
+       #endif
+        if (o == nullptr)
+            for (auto& d : juce::MidiOutput::getAvailableDevices())
+                if (d.name == name) { o = juce::MidiOutput::openDevice (d.identifier); break; }
+        if (o == nullptr) return false;
+        out = std::move (o); cur = name;
+        return true;
+    }
+
+    void restoreLast()
+    {
+        if (isOpen()) return;
+        const auto n = cacheDir().getChildFile ("port.txt").loadFileAsString().trim();
+        if (n.isNotEmpty()) open (n);
+    }
+
+    juce::String current() const { const juce::ScopedLock l (cs); return cur; }
+    bool isOpen() const { const juce::ScopedLock l (cs); return out != nullptr; }
+
+    bool locate (double sec)
+    {
+        const juce::ScopedLock l (cs);
+        if (out == nullptr) return false;
+        sec = juce::jmax (0.0, sec);
+        const int whole = (int) sec;
+        const double fr = (sec - whole) * 30.0;              // 30 fps non-drop
+        const int frames = (int) fr, sub = (int) ((fr - frames) * 100.0);
+        const juce::uint8 d[] = { 0x7f, 0x7f, 0x06, 0x44, 0x06, 0x01,
+                                  (juce::uint8) (0x60 | ((whole / 3600) % 24)), (juce::uint8) ((whole / 60) % 60),
+                                  (juce::uint8) (whole % 60), (juce::uint8) frames, (juce::uint8) sub };
+        out->sendMessageNow (juce::MidiMessage::createSysExMessage (d, (int) sizeof (d)));
+        return true;
+    }
+
+    bool command (juce::uint8 cmd)   // MMC: 0x01 Stop, 0x02 Play
+    {
+        const juce::ScopedLock l (cs);
+        if (out == nullptr) return false;
+        const juce::uint8 d[] = { 0x7f, 0x7f, 0x06, cmd };
+        out->sendMessageNow (juce::MidiMessage::createSysExMessage (d, (int) sizeof (d)));
+        return true;
+    }
+    bool play() { return command (0x02); }
+    bool stop() { return command (0x01); }
 
 private:
-    ARA::PlugIn::HostPlaybackController* pc() { return bound.empty() ? nullptr : bound.back()->getHostPlaybackController(); }
-    std::vector<ARA::PlugIn::DocumentController*> bound;   // shortcut: en son bağlanan doküman kullanılır, aynı anda tek doküman varsayılır
+    mutable juce::CriticalSection cs;
+    std::unique_ptr<juce::MidiOutput> out;
+    juce::String cur;
 };

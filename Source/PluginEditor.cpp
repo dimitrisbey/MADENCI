@@ -50,6 +50,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     : AudioProcessorEditor (&p), proc (p), timeline (p.state)
 {
     setLookAndFeel (&look);
+    HostSeek::get().restoreLast();   // son seçilen MIDI çıkışı yeni instance'ta da açık gelsin
     addAndMakeVisible (timeline);
 
     nameBox.setText (proc.state->name, false);
@@ -57,6 +58,25 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     nameBox.setFont (uiFont (13.f));
     nameBox.onTextChange = [this] { proc.state->name = nameBox.getText(); };
     addAndMakeVisible (nameBox);
+
+    // MIDI çıkışı (loopMIDI): host'a konum / oynat / durdur komutları MMC ile gider
+    seekBox.addItem (TR ("MIDI: kapalı"), 1);
+    int id = 2;
+    for (auto& d : HostSeek::get().devices()) seekBox.addItem (TR ("MIDI → ") + d, id++);
+    {
+        const auto cur = HostSeek::get().current();
+        seekBox.setSelectedId (1, juce::dontSendNotification);
+        for (int i = 0; i < seekBox.getNumItems(); ++i)
+            if (cur.isNotEmpty() && seekBox.getItemText (i).endsWith (cur)) seekBox.setSelectedItemIndex (i, juce::dontSendNotification);
+    }
+    seekBox.onChange = [this]
+    {
+        const int i = seekBox.getSelectedItemIndex();
+        if (seekBox.getSelectedId() == 1) { HostSeek::get().open ({}); return; }
+        const auto name = seekBox.getItemText (i).fromFirstOccurrenceOf (TR ("MIDI → "), false, false);
+        if (! HostSeek::get().open (name)) { showToast (TR ("Çıkış açılamadı.")); seekBox.setSelectedId (1, juce::dontSendNotification); }
+    };
+    addAndMakeVisible (seekBox);
 
     // transport
     prevBtn.icon = Icon::prev();  prevBtn.setTooltip (TR ("Başa dön (Home)"));
@@ -71,12 +91,6 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     timeLabel.setFont (monoFont (16.f));
     timeLabel.setJustificationType (juce::Justification::centredLeft);
     addAndMakeVisible (timeLabel);
-
-    autoBtn.setButtonText (TR ("Otomatik hazırla"));
-    autoBtn.setTooltip (TR ("Efekt eklenince / değişince kaynak sesi ARA ile kendiliğinden tarar"));
-    autoBtn.setToggleState (Settings::get().autoPrime.load(), juce::dontSendNotification);
-    autoBtn.onClick = [this] { Settings::get().autoPrime = autoBtn.getToggleState(); Settings::get().save(); };
-    addAndMakeVisible (autoBtn);
 
     scanBtn.setButtonText (TR ("Tara"));
     scanBtn.setTooltip (TR ("Görünen aralığı baştan sona oynatıp tüm vokalin waveform'unu önceden çıkarır"));
@@ -98,13 +112,11 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     s1.onValueChange = [this] { applyParam (0, (float) s1.getValue()); };
     s2.onValueChange = [this] { applyParam (1, (float) s2.getValue()); };
 
-    for (auto* l : { &l1, &l2, &info, &selLabel, &status, &timeLabel }) addAndMakeVisible (l);
+    for (auto* l : { &l1, &l2, &selLabel, &status, &timeLabel }) addAndMakeVisible (l);
     selLabel.setFont (uiFont (15.f, true));
     status.setJustificationType (juce::Justification::centredRight);
     status.setFont (uiFont (12.f));
     for (auto* l : { &l1, &l2 }) { l->setColour (juce::Label::textColourId, Pal::dim); l->setFont (uiFont (12.5f)); }
-    info.setColour (juce::Label::textColourId, Pal::dim);
-    info.setFont (uiFont (12.5f));
 
     for (int i = 0; i < kNumNotes; ++i) notes.items.add (noteDef (i).name);
     notes.onPick = [this] (int d)
@@ -114,21 +126,8 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     };
     addChildComponent (notes);
 
-    primeBtn.setButtonText (TR ("Şimdi tara"));
-    primeBtn.setTooltip (TR ("Bu efektin kaynağını host'u oynatarak yakalar (zaten varsa yeniden)"));
-    primeBtn.onClick = [this] { timeline.primeSelected(); };
-    addChildComponent (primeBtn);
-
-    delBtn.icon = Icon::trash();    delBtn.setTooltip (TR ("Sil (Delete)"));
-    dupBtn.icon = Icon::copy();     dupBtn.setTooltip (TR ("Çoğalt"));
-    listenBtn.icon = Icon::play();  listenBtn.setTooltip (TR ("Efekti dinle (çift tık)"));
-    delBtn.onClick = [this] { timeline.deleteSelected(); };
-    dupBtn.onClick = [this] { timeline.duplicateSelected(); };
-    listenBtn.onClick = [this] { timeline.audition(); };
-    for (auto* b : { &delBtn, &dupBtn, &listenBtn }) addChildComponent (b);
-
     timeline.onSelectionChanged = [this] { refreshPanel(); };
-    timeline.onNoSeekOutput = [this] { showToast (TR ("ARA2 bağlantısı yok: MADENCI'yi host'ta ses olayına ARA uzantısı olarak ekle.")); };
+    timeline.onNoSeekOutput = [this] { showToast (TR ("Sağ üstten MIDI çıkışını seç (loopMIDI portu + Studio One MMC).")); };
     refreshPanel();
     timerCallback();
     startTimerHz (15);
@@ -163,19 +162,15 @@ void MadenciEditor::refreshPanel()
 {
     std::shared_ptr<TrackState> t; Effect e;
     const bool has = timeline.getSelected (t, e);
-    for (juce::Component* c : { (juce::Component*) &l1, (juce::Component*) &l2, (juce::Component*) &s1, (juce::Component*) &s2,
-                                (juce::Component*) &delBtn, (juce::Component*) &dupBtn, (juce::Component*) &listenBtn })
+    if (has != hasSel) { hasSel = has; resized(); }
+    for (juce::Component* c : { (juce::Component*) &l1, (juce::Component*) &l2, (juce::Component*) &s1, (juce::Component*) &s2 })
         c->setVisible (has);
     notes.setVisible (has && e.type == Stutter);
-    primeBtn.setVisible (has && e.type != Thick);
-    info.setVisible (has);
+    selLabel.setVisible (has);
 
     if (! has)
     {
         accent = Pal::faint;
-        selLabel.setText (TR ("Efekt seçili değil — timeline'a sağ tıkla → Efekt ekle"), juce::dontSendNotification);
-        selLabel.setColour (juce::Label::textColourId, Pal::dim);
-        selLabel.setFont (uiFont (13.f));
         repaint();
         return;
     }
@@ -217,16 +212,6 @@ void MadenciEditor::timerCallback()
     status.setText (s, juce::dontSendNotification);
     scanBtn.setButtonText (busy ? TR ("Durdur") : TR ("Tara"));
     syncBtn.setButtonText (TR ("Senkron ") + juce::String (juce::roundToInt (Settings::get().syncMs.load())) + " ms");
-
-    std::shared_ptr<TrackState> ts; Effect e;
-    if (! timeline.getSelected (ts, e)) return;
-    const bool needs = e.type != Thick, ready = ! needs || ts->isReady (e.id);
-    primeBtn.setVisible (needs && ! ready);
-    const double host = ts->hostBpm.load();
-    juce::String txt = ready ? TR ("● hazır") : TR ("○ kaynak henüz yakalanmadı");
-    if (e.type == Stutter)
-        txt = juce::String (effBpm (host), 1) + " BPM " + (host >= 20.0 ? TR ("(projeden)") : TR ("(proje BPM vermiyor)")) + "   " + txt;
-    info.setText (txt, juce::dontSendNotification);
 }
 
 void MadenciEditor::paint (juce::Graphics& g)
@@ -250,11 +235,12 @@ void MadenciEditor::paint (juce::Graphics& g)
     g.drawText ("MADENCI", 56, 16, 100, 28, juce::Justification::centredLeft, false);
 
     // inspector kartı
+    if (! hasSel) return;
     const auto c = cardR.toFloat();
     g.setColour (Pal::card);
-    g.fillRoundedRectangle (c, 14.f);
-    g.setColour (Pal::line);
-    g.drawRoundedRectangle (c.reduced (0.5f), 14.f, 1.f);
+    g.fillRoundedRectangle (c, 20.f);
+    g.setColour (juce::Colours::white.withAlpha (0.07f));
+    g.drawRoundedRectangle (c.reduced (0.5f), 20.f, 1.f);
     g.setColour (accent);
     g.fillEllipse (c.getX() + 20.f, c.getY() + 26.f, 8.f, 8.f);
 }
@@ -262,8 +248,8 @@ void MadenciEditor::paint (juce::Graphics& g)
 void MadenciEditor::resized()
 {
     auto a = getLocalBounds();
-    barR = a.removeFromTop (60);
-    auto top = barR.reduced (16, 13);
+    barR = a.removeFromTop (56);
+    auto top = barR.reduced (16, 11);
     top.removeFromLeft (150);
     nameBox.setBounds (top.removeFromLeft (140));
     top.removeFromLeft (24);
@@ -275,39 +261,37 @@ void MadenciEditor::resized()
     top.removeFromLeft (12);
     timeLabel.setBounds (top.removeFromLeft (100));
 
+    seekBox.setBounds (top.removeFromRight (200));
     top.removeFromRight (8);
     syncBtn.setBounds (top.removeFromRight (118));
-    top.removeFromRight (14);
-    autoBtn.setBounds (top.removeFromRight (140));
     top.removeFromRight (8);
     scanBtn.setBounds (top.removeFromRight (70));
 
-    auto bottom = a.removeFromBottom (172);
-    cardR = bottom.reduced (14, 10);
-    auto in = cardR.reduced (20, 14);
+    if (hasSel)
+    {
+        auto bottom = a.removeFromBottom (128);
+        cardR = bottom.reduced (14, 10);
+        auto in = cardR.reduced (22, 12);
 
-    auto row0 = in.removeFromTop (30);
-    row0.removeFromLeft (20);   // renk noktası
-    delBtn.setBounds (row0.removeFromRight (30));
-    row0.removeFromRight (4);
-    dupBtn.setBounds (row0.removeFromRight (30));
-    row0.removeFromRight (4);
-    listenBtn.setBounds (row0.removeFromRight (30));
-    status.setBounds (row0.removeFromRight (juce::jmin (380, row0.getWidth() / 2)));
-    selLabel.setBounds (row0);
+        auto row0 = in.removeFromTop (26);
+        row0.removeFromLeft (20);   // renk noktası
+        status.setBounds (row0.removeFromRight (juce::jmin (380, row0.getWidth() / 2)));
+        selLabel.setBounds (row0);
 
-    in.removeFromTop (8);
-    auto left = in.removeFromLeft (in.getWidth() / 2);
-    auto r1 = left.removeFromTop (38), r2 = left.removeFromTop (38);
-    l1.setBounds (r1.removeFromLeft (76)); s1.setBounds (r1);
-    l2.setBounds (r2.removeFromLeft (76)); s2.setBounds (r2);
+        in.removeFromTop (6);
+        auto left = in.removeFromLeft (in.getWidth() / 2);
+        auto r1 = left.removeFromTop (34), r2 = left.removeFromTop (34);
+        l1.setBounds (r1.removeFromLeft (76)); s1.setBounds (r1);
+        l2.setBounds (r2.removeFromLeft (76)); s2.setBounds (r2);
 
-    in.removeFromLeft (28);
-    notes.setBounds (in.removeFromTop (32).withTrimmedRight (4));
-    in.removeFromTop (6);
-    auto r3 = in.removeFromTop (30);
-    primeBtn.setBounds (r3.removeFromRight (96).reduced (0, 2));
-    info.setBounds (r3);
+        in.removeFromLeft (28);
+        notes.setBounds (in.removeFromTop (32).withTrimmedRight (4));
+    }
+    else
+    {
+        cardR = {};
+        status.setBounds (566, 11, juce::jmax (0, getWidth() - 566 - 16 - 200 - 8 - 118 - 8 - 70 - 8), 34);
+    }
 
     timeline.setBounds (a);
 }

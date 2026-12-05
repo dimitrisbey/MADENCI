@@ -46,17 +46,17 @@ private:
     juce::TooltipWindow tooltip { this, 450 };
     TimelineComponent timeline;
     juce::TextEditor nameBox;
-    juce::ToggleButton autoBtn;
-    juce::TextButton scanBtn { "Tara" }, syncBtn, primeBtn { "Şimdi tara" };
-    IconButton prevBtn, playBtn, loopBtn, listenBtn, dupBtn, delBtn;
+    juce::ComboBox seekBox;
+    juce::TextButton scanBtn { "Tara" }, syncBtn;
+    IconButton prevBtn, playBtn, loopBtn;
     ChipBar notes;
-    juce::Label timeLabel, status, selLabel, l1, l2, info;
+    juce::Label timeLabel, status, selLabel, l1, l2;
     juce::Slider s1, s2;
     juce::Rectangle<int> barR, cardR;
     juce::Colour accent { Pal::faint };
     juce::String toastText;
     juce::uint32 toastUntil = 0;
-    bool wasPlaying = false;
+    bool wasPlaying = false, hasSel = false;
 
     void timerCallback() override;
     void refreshPanel();
