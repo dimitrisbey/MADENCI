@@ -1,6 +1,7 @@
 #pragma once
 #include "Shared.h"
 #include "Look.h"
+#include "History.h"
 #include <functional>
 #include <map>
 #include <unordered_map>
@@ -303,6 +304,18 @@ public:
         touch();
     }
 
+    // Undo / Redo sonrası: silinen efektler seçimden düşer, kontrol kartı ve çizim yenilenir
+    void historyApplied()
+    {
+        std::vector<int> alive;
+        for (auto& it : selectedItems()) alive.push_back (it.second);
+        selIds = alive;
+        if (alive.empty()) { selTrack.reset(); selId = -1; }
+        else if (! isSel (selId)) { selId = alive.back(); selTrack = selectedItems().back().first; }
+        if (onSelectionChanged) onSelectionChanged();
+        touch();
+    }
+
     void select (std::shared_ptr<TrackState> t, int id)   // tek seçim
     {
         selTrack = t; selId = id;
@@ -327,6 +340,7 @@ public:
 
     void deleteSelected()
     {
+        FxHistory::Group grp;
         for (auto& t : visibleTracks())
         {
             auto v = *t->getEffects();
@@ -391,6 +405,7 @@ public:
     }
     void muteAll()
     {
+        FxHistory::Group grp;
         const bool target = ! allMuted();
         for (auto& t : Registry::get().list())
         {
@@ -470,6 +485,7 @@ public:
 
     void mouseDown (const juce::MouseEvent& e) override
     {
+        FxHistory::get().beginGesture();   // mouseUp'a kadar (Alt+kopya, taşıma, boyut, fade) tek Undo işlemi
         grabKeyboardFocus();
         auto h = hitTest (e.getPosition());
         dragMode = 0; panning = false; scrubbing = false; emptyClick = false; marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
@@ -681,6 +697,7 @@ public:
         else if (collapseOnUp && dragMode != 0 && ! e.mouseWasDraggedSinceMouseDown()) select (dragTrack, dragId);       // grup içinde sürüklemeden tık: tek seçim
         dragMode = 0; panning = false; scrubbing = false; emptyClick = false; dragTrack = nullptr;
         marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
+        FxHistory::get().endGesture();
         repaint();
     }
 
@@ -1166,6 +1183,7 @@ private:
             it.push_back ({ TR ("SİL"), {}, juce::Colour (0xffff6961), juce::Colour (0xffd70015), 2 });
             pop.onPick = [this, group, allMuted, allFan, track, id] (int r)
             {
+                FxHistory::Group grp;
                 if (r == 1) { for (auto& gi : group) modify (gi.first, gi.second, [allMuted] (Effect& f) { f.muted = ! allMuted; }); }
                 else if (r == 3)
                 {
@@ -1182,6 +1200,7 @@ private:
         if (anyEffects()) it.push_back ({ TR (allMuted() ? "BÜTÜN EFEKTLERİ AÇ" : "BÜTÜN EFEKTLERİ SUSTUR"), {}, g1, g2, 100, true });
         pop.onPick = [this, track, t] (int r)
         {
+            FxHistory::Group grp;
             if (r == 100) muteAll(); else addEffect (track, r - 10, t);
         };
         pop.open (std::move (it), false, p.toFloat());

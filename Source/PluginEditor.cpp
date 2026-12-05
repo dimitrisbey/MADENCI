@@ -69,8 +69,9 @@ struct AutoEditor : juce::Component
         g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
-    void mouseDown (const juce::MouseEvent& e) override { last = -1; draw (e.position); }
+    void mouseDown (const juce::MouseEvent& e) override { FxHistory::get().beginGesture(); last = -1; draw (e.position); }   // çizim = tek Undo işlemi
     void mouseDrag (const juce::MouseEvent& e) override { draw (e.position); }
+    void mouseUp (const juce::MouseEvent&) override { if (auto* h = FxHistory::peek()) h->endGesture(); }
     void mouseDoubleClick (const juce::MouseEvent&) override { std::fill (std::begin (v), std::end (v), 0.f); push(); }
 
     void draw (juce::Point<float> p)
@@ -115,11 +116,15 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     prevBtn.onClick = [this] { timeline.seekTo (0.0); };
     playBtn.onClick = [this] { timeline.togglePlay(); };
     loopBtn.onClick = [this] { timeline.loopOn = loopBtn.getToggleState(); };
-    for (auto* b : { &prevBtn, &playBtn, &loopBtn }) addAndMakeVisible (b);
+    undoBtn.icon = Icon::undo();  undoBtn.setTooltip (TR ("Geri al (Ctrl+Z)"));
+    redoBtn.icon = Icon::redo();  redoBtn.setTooltip (TR ("İleri al (Ctrl+Y / Ctrl+Shift+Z)"));
+    undoBtn.onClick = [this] { stepHistory (false); };
+    redoBtn.onClick = [this] { stepHistory (true); };
+    for (auto* b : { &prevBtn, &playBtn, &loopBtn, &undoBtn, &redoBtn }) addAndMakeVisible (b);
 
     // Boşluk her zaman transport'a gitsin: düğmeler odağı (ve Boşluk'la "tıklanmayı") kapmasın, odak editörde / timeline'da kalsın
     setWantsKeyboardFocus (true);
-    for (auto* b : std::initializer_list<juce::Button*> { &prevBtn, &playBtn, &loopBtn, &scanBtn }) b->setWantsKeyboardFocus (false);
+    for (auto* b : std::initializer_list<juce::Button*> { &prevBtn, &playBtn, &loopBtn, &undoBtn, &redoBtn, &scanBtn }) b->setWantsKeyboardFocus (false);
     spaceHookAdd (*this);
 
     timeLabel.setFont (monoFont (16.f));
@@ -189,6 +194,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
 
     timeline.onSelectionChanged = [this] { refreshPanel(); };
     timeline.onNoSeekOutput = [this] { showToast (TR ("loopMIDI portu bulunamadı. loopMIDI'yi başlatıp pencereyi yeniden aç.")); };
+    seenRev = FxHistory::get().revision();
     refreshPanel();
     timerCallback();
     startTimerHz (15);
@@ -202,7 +208,28 @@ MadenciEditor::~MadenciEditor() { spaceHookRemove (*this); stopTimer(); setLookA
 
 bool MadenciEditor::keyPressed (const juce::KeyPress& k)
 {
-    return k == juce::KeyPress::spaceKey && timeline.handleSpace();   // metin kutusu Boşluk'u zaten kendi tüketir, buraya gelmez
+    if (k == juce::KeyPress::spaceKey) return timeline.handleSpace();   // metin kutusu Boşluk'u zaten kendi tüketir, buraya gelmez
+
+    // Ctrl+Z geri al, Ctrl+Y / Ctrl+Shift+Z ileri al (macOS'ta Cmd). Yapılacak bir şey yoksa tuş tüketilmez, DAW'ın kendi Undo'su çalışır.
+    const auto m = k.getModifiers();
+    const int c = k.getKeyCode() < 256 ? (int) juce::CharacterFunctions::toLowerCase ((juce::juce_wchar) k.getKeyCode()) : 0;
+    if (m.isCommandDown() && ! m.isAltDown())
+    {
+        if (c == 'z') return stepHistory (m.isShiftDown());
+        if (c == 'y' && ! m.isShiftDown()) return stepHistory (true);
+    }
+    return false;
+}
+
+bool MadenciEditor::stepHistory (bool redo)
+{
+    auto& h = FxHistory::get();
+    if (redo ? ! h.canRedo() : ! h.canUndo()) return false;
+    if (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown()) return true;   // sürükleme sürerken geçmişe dokunma (tuşu yine de tüket)
+    if (! (redo ? h.redo() : h.undo())) return false;
+    seenRev = h.revision();
+    timeline.historyApplied();
+    return true;
 }
 
 void MadenciEditor::showToast (const juce::String& m)
@@ -303,6 +330,12 @@ void MadenciEditor::syncValues()
 
 void MadenciEditor::timerCallback()
 {
+    auto& hist = FxHistory::get();
+    hist.flushStale();
+    if (hist.revision() != seenRev) { seenRev = hist.revision(); timeline.historyApplied(); }   // başka bir instance'ın penceresinden yapılan undo / redo
+    undoBtn.setEnabled (hist.canUndo());
+    redoBtn.setEnabled (hist.canRedo());
+
     syncValues();
 
     const double t = timeline.shownTime();
@@ -349,11 +382,15 @@ void MadenciEditor::resized()
     top.removeFromLeft (4);
     loopBtn.setBounds (top.removeFromLeft (34));
     top.removeFromLeft (12);
+    undoBtn.setBounds (top.removeFromLeft (34));
+    top.removeFromLeft (4);
+    redoBtn.setBounds (top.removeFromLeft (34));
+    top.removeFromLeft (12);
     timeLabel.setBounds (top.removeFromLeft (60));
 
     scanBtn.setBounds (top.removeFromRight (70));
 
-    status.setBounds (376, 11, juce::jmax (0, getWidth() - 376 - 16 - 70 - 8), 34);
+    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 8), 34);
 
     timeline.setBounds (a);
     panel.setArea (a);
@@ -376,18 +413,36 @@ namespace
 {
     std::vector<MadenciEditor*> gHooked;   // sadece message thread (kanca da orada çalışır)
     HHOOK gHook = nullptr;
+    int gHistKey = 0;   // kancanın yuttuğu Undo / Redo tuşu (bırakılması da yutulur)
 
     LRESULT CALLBACK spaceHookProc (int code, WPARAM wp, LPARAM lp)
     {
+        const bool up = (lp & (1u << 31)) != 0, repeat = (lp & (1u << 30)) != 0;
         if (code == HC_ACTION && wp == VK_SPACE)
             for (auto* e : gHooked)
                 if (e->wantsSpace())
                 {
-                    const bool up = (lp & (1u << 31)) != 0, repeat = (lp & (1u << 30)) != 0;
                     if (! up && ! repeat)   // ilk basış; tekrar ve bırakma sadece yutulur
                         juce::MessageManager::callAsync ([w = juce::Component::SafePointer<MadenciEditor> (e)] { if (w != nullptr) w->spaceFromHook(); });
                     return 1;
                 }
+
+        // Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z: sadece odak bizim penceredeyse VE geri alınacak / ileri alınacak bir şey varsa yutulur; yoksa DAW'a gider
+        if (code == HC_ACTION && (wp == 'Z' || wp == 'Y'))
+        {
+            if (up && gHistKey == (int) wp) { gHistKey = 0; return 1; }   // yuttuğumuz tuşun bırakılması da yutulur
+            if (! up && (GetKeyState (VK_CONTROL) & 0x8000) && ! (GetKeyState (VK_MENU) & 0x8000))
+            {
+                const bool redo = wp == 'Y' || (GetKeyState (VK_SHIFT) & 0x8000) != 0;
+                for (auto* e : gHooked)
+                    if (e->wantsSpace() && e->canStepHistory (redo))
+                    {
+                        gHistKey = (int) wp;
+                        juce::MessageManager::callAsync ([w = juce::Component::SafePointer<MadenciEditor> (e), redo] { if (w != nullptr) w->historyFromHook (redo); });
+                        return 1;
+                    }
+            }
+        }
         return CallNextHookEx (nullptr, code, wp, lp);
     }
 }

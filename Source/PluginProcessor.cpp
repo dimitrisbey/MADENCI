@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "History.h"
 
 static constexpr int kMagic = 0x3243444d;   // "MDC2" (5 ms dilimli waveform + sayfa bayraklı kaynak ses)
 static constexpr int kPages = TrackState::kChunk >> TrackState::kPageBits;
@@ -86,6 +87,7 @@ MadenciProcessor::MadenciProcessor()
     : AudioProcessor (makeBuses()), state (std::make_shared<TrackState>())
 {
     Registry::get().add (state);
+    FxHistory::get();   // kayıt kancasını kur (düzenlemeler editör açılmadan da güvenle kaydedilir)
     for (int i = 0; i <= kAux; ++i)
     {
         lanes[i] = std::make_unique<Lane>();
@@ -743,7 +745,7 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
     state->ui.pps = juce::jlimit (2.0, 1500.0, xml->getDoubleAttribute ("pps", 80.0));
     state->ui.selTrack = state;
     state->ui.selId = sel >= 0 && sel < (int) v.size() ? v[(size_t) sel].id : -1;
-    state->setEffects (std::move (v));
+    state->setEffectsSilent (std::move (v));
 
     for (auto* x : xml->getChildWithTagNameIterator ("LANE"))
     {
@@ -753,9 +755,10 @@ void MadenciProcessor::setStateInformation (const void* data, int size)
         st.name = x->getStringAttribute ("name", st.name);
         Registry::get().setOrder (st, x->getIntAttribute ("ord", st.order.load()));
         restoreId (st, x->getStringAttribute ("trackId"));
-        st.setEffects (readFx (*x, ver));
+        st.setEffectsSilent (readFx (*x, ver));
     }
     worker.notify();
+    FxHistory::get().clear();   // yüklenen durum eski anlık görüntülerle uyuşmaz
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MadenciProcessor(); }

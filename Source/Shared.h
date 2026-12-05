@@ -199,8 +199,13 @@ inline Effect makeEffect (int type, double start)
     return e;
 }
 
+struct TrackState;
+// Undo/Redo kaydı kancası (History.h kurar): setEffects çağrılarında (önce, sonra) anlık görüntüsünü bildirir
+using FxRecordFn = void (*) (TrackState&, const std::shared_ptr<const std::vector<Effect>>&, const std::shared_ptr<const std::vector<Effect>>&);
+inline FxRecordFn gFxRecord = nullptr;
+
 // Bir vokal track'inin (= plugin instance'ının) paylaşılan durumu. UI ve audio thread bunu kullanır.
-struct TrackState
+struct TrackState : std::enable_shared_from_this<TrackState>
 {
     static constexpr int kBuckets = 360000;       // 30 dk, 5 ms'lik waveform dilimleri (örnek sayısından bağımsız: dilim = 1/200 sn)
     static constexpr int kPerSec = 200;
@@ -320,11 +325,19 @@ struct TrackState
         const juce::SpinLock::ScopedLockType l (lock);
         return effects;
     }
-    void setEffects (std::vector<Effect> v)
+    void setEffects (std::vector<Effect> v)   // kullanıcı düzenlemesi: Undo/Redo geçmişine yazılır
     {
         std::shared_ptr<const std::vector<Effect>> p = std::make_shared<std::vector<Effect>> (std::move (v));
-        { const juce::SpinLock::ScopedLockType l (lock); effects = p; }
+        const auto old = setEffectsPtr (p);
+        if (gFxRecord != nullptr) gFxRecord (*this, old, p);
+    }
+    void setEffectsSilent (std::vector<Effect> v) { setEffectsPtr (std::make_shared<std::vector<Effect>> (std::move (v))); }   // proje yükleme: geçmişe yazılmaz
+    std::shared_ptr<const std::vector<Effect>> setEffectsPtr (std::shared_ptr<const std::vector<Effect>> p)   // undo / redo: geçmişe yazılmaz. Önceki listeyi döndürür
+    {
+        std::shared_ptr<const std::vector<Effect>> old;
+        { const juce::SpinLock::ScopedLockType l (lock); old = std::move (effects); effects = std::move (p); }
         if (auto* w = wake.load()) w->notify();
+        return old;
     }
     bool tryGetEffects (std::shared_ptr<const std::vector<Effect>>& out)   // audio thread
     {

@@ -146,9 +146,13 @@ public:
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;   // timeline dışında (düğme, panel, boş alan) odak olsa da Boşluk transport'u çalıştırır
 
+    bool stepHistory (bool redo);                        // Undo / Redo; yapılacak bir şey yoksa false (tuş DAW'a kalır)
+
    #if JUCE_WINDOWS
     bool wantsSpace() const;                             // host klavye kancası için: odak bu editör penceresinde mi (ve bir metin kutusu değil mi)
     void spaceFromHook() { timeline.handleSpace(); }
+    bool canStepHistory (bool redo) const { auto& h = FxHistory::get(); return redo ? h.canRedo() : h.canUndo(); }
+    void historyFromHook (bool redo) { stepHistory (redo); }
    #endif
 
 private:
@@ -158,12 +162,13 @@ private:
     TimelineComponent timeline;
     FxPanel panel;
     juce::TextButton scanBtn { "Tara" };
-    IconButton prevBtn, playBtn, loopBtn;
+    IconButton prevBtn, playBtn, loopBtn, undoBtn, redoBtn;
     juce::Label timeLabel, status;
     juce::Rectangle<int> barR;
     juce::String toastText;
     juce::uint32 toastUntil = 0;
     bool wasPlaying = false;
+    unsigned seenRev = 0;
 
     void timerCallback() override;
     void refreshPanel();

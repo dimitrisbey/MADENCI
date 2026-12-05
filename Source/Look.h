@@ -1,5 +1,6 @@
 #pragma once
 #include "Shared.h"
+#include "History.h"
 
 namespace Pal
 {
@@ -38,6 +39,14 @@ namespace Icon
     inline juce::Path play()  { juce::Path p; p.addTriangle (.30f, .16f, .30f, .84f, .86f, .50f); return p; }
     inline juce::Path stop()  { juce::Path p; p.addRoundedRectangle (.22f, .22f, .56f, .56f, .09f); return p; }
     inline juce::Path prev()  { juce::Path p; p.addRoundedRectangle (.16f, .18f, .11f, .64f, .04f); p.addTriangle (.84f, .18f, .84f, .82f, .32f, .50f); return p; }
+    inline juce::Path undo()   // sola dönen ok (geri al)
+    {
+        juce::Path q; q.addCentredArc (.5f, .58f, .27f, .27f, 0.f, -1.5708f, 2.2f, true);
+        auto p = stroked (q, .10f);
+        p.addTriangle (.06f, .56f, .40f, .56f, .23f, .84f);
+        return p;
+    }
+    inline juce::Path redo() { auto p = undo(); p.applyTransform (juce::AffineTransform::scale (-1.f, 1.f).translated (1.f, 0.f)); return p; }
     inline juce::Path loop()
     {
         juce::Path q; q.addRoundedRectangle (.16f, .30f, .68f, .42f, .21f);
@@ -355,7 +364,7 @@ struct MadenciLook : juce::LookAndFeel_V4
 };
 
 // Döner düğme: ortasında parametre ikonu, altında değer ve isim. Dikey sürükle / tekerlek / çift tık = varsayılan.
-struct Knob : juce::Slider
+struct Knob : juce::Slider, private juce::Timer
 {
     juce::String name, suffix;
     juce::Path icon;
@@ -376,8 +385,25 @@ struct Knob : juce::Slider
     void mouseUp (const juce::MouseEvent& e) override { if (! rightDown && ! toggleDown) juce::Slider::mouseUp (e); rightDown = toggleDown = false; }
     void mouseDoubleClick (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu() && ! toggle) juce::Slider::mouseDoubleClick (e); }
 
+    ~Knob() override { stopTimer(); if (wheelOpen) if (auto* h = FxHistory::peek()) h->endGesture(); }
+
+    // Undo/Redo: sürükleme, çift tık ve tekerlek serisi tek işlem (Slider her tekerlek tıkını ayrı sürükleme sayar, o yüzden 350 ms birleştirilir)
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (! wheelOpen) { wheelOpen = true; FxHistory::get().beginGesture(); }
+        startTimer (350);
+        juce::Slider::mouseWheelMove (e, w);
+    }
+    void timerCallback() override
+    {
+        stopTimer();
+        if (wheelOpen) { wheelOpen = false; if (auto* h = FxHistory::peek()) h->endGesture(); }
+    }
+
     Knob()
     {
+        onDragStart = [] { FxHistory::get().beginGesture(); };
+        onDragEnd   = [] { if (auto* h = FxHistory::peek()) h->endGesture(); };
         setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
         setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
         setMouseDragSensitivity (160);
@@ -427,5 +453,5 @@ struct Knob : juce::Slider
     }
 
 private:
-    bool rightDown = false, toggleDown = false;
+    bool rightDown = false, toggleDown = false, wheelOpen = false;
 };
