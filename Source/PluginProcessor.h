@@ -305,7 +305,7 @@ private:
         PitchShifter sps[2]; PhoneChain sphn[2]; Biquad sdk1[2], sdk2[2];   // alt efektlerin kendi durumu: ana efektinkilerle çakışmasın
         int sthickId = -1;
         bool sphoneOn = false, sdarkOn = false;
-        struct XFx { WideChain wid; BurnChain brn[2]; Vocoder voc; bool on[3] = { false, false, false }; } xfx[2];   // Wider / Burn / Vocoder durumu: 0 ana efekt, 1 alt efekt
+        struct XFx { WideChain wid; BurnChain brn[2]; struct Vocoder voc; bool on[3] = { false, false, false }; } xfx[2];   // Wider / Burn / Vocoder durumu: 0 ana efekt, 1 alt efekt
         Biquad dk1[2], dk2[2];   // Delay karanlık ses (2x alçak geçiren)
         bool phoneOn = false, darkOn = false;
         juce::SpinLock swLock;
