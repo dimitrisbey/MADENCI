@@ -139,16 +139,16 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     colourBtn.setTooltip (TR ("Track renkleri (DAW'daki renkler). Sol tık: aç / kapat, sağ tık: Kapalı / Tam / Kısmi"));
     colourBtn.on = Settings::get().colourMode.load() != 0;
     colourBtn.onLeft = [this] { setColourMode (Settings::get().colourMode.load() != 0 ? 0 : lastColourOn); };
-    colourBtn.onRight = [this]
+    colourBtn.onRight = [this, safeThis = juce::Component::SafePointer<MadenciEditor> (this)]
     {
         juce::PopupMenu m;
         const int cur = Settings::get().colourMode.load();
         m.addItem (1, TR ("Kapalı"), true, cur == 0);
         m.addItem (2, TR ("Tam"), true, cur == 1);
         m.addItem (3, TR ("Kısmi"), true, cur == 2);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&colourBtn), [self = juce::Component::SafePointer<MadenciEditor> (this)] (int r)
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&colourBtn), [safeThis] (int r)
         {
-            if (self != nullptr && r > 0) self->setColourMode (r - 1);
+            if (safeThis != nullptr && r > 0) safeThis->setColourMode (r - 1);
         });
     };
     addAndMakeVisible (colourBtn);
