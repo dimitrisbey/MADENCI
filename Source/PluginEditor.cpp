@@ -144,9 +144,9 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
 
     // efekt kontrolleri (sağdan kayan kartlar)
     addChildComponent (panel);
-    panel.onClose = [this] (int ci)
+    panel.onClose = [self = juce::Component::SafePointer<MadenciEditor> (this)] (int ci)   // MSVC: iç lambda'da 'this' dış lambda sayılıyordu
     {
-        juce::MessageManager::callAsync ([w = juce::Component::SafePointer<MadenciEditor> (this), ci] { if (w != nullptr) w->removeCard (ci); });   // kart kendi tıklamasında silinmesin
+        juce::MessageManager::callAsync ([self, ci] { if (self != nullptr) self->removeCard (ci); });   // kart kendi tıklamasında silinmesin
     };
 
     for (auto* l : { &status, &timeLabel }) addAndMakeVisible (l);
