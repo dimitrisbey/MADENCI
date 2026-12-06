@@ -70,6 +70,7 @@ struct Effect
     int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate
     float fanSmooth = 2.f;              // FAN geçiş süresi (ms): açık <-> kapalı yumuşatma
     float reverb = 0.f;                 // Stutter: tekrarlara reverb (0 = yok, 1 = tam)
+    int parent = 0;                     // yalnızca motor listesinde (flattenFx): alt efektin ana efektinin id'si, 0 = ana efekt
     std::vector<Effect> subs;           // EKLE ile bu efektin üstüne eklenenler (Fan hariç: o 'fan' alanlarında). Konum / uzunluk ana efektten gelir, bkz. flattenFx
 };
 
@@ -84,7 +85,7 @@ inline std::vector<Effect> flattenFx (const std::vector<Effect>& v)
         out.back().subs.clear();
         for (auto s : e.subs)
         {
-            s.start = e.start; s.length = e.length; s.muted = s.muted || e.muted;
+            s.start = e.start; s.length = e.length; s.muted = s.muted || e.muted; s.parent = e.id;
             s.fadeIn = juce::jlimit (0.0, s.length, s.fadeIn);
             s.fadeOut = juce::jlimit (0.0, s.length - s.fadeIn, s.fadeOut);
             s.subs.clear();
@@ -245,6 +246,24 @@ inline void modWindow (const Effect& e, double start, double length, double bpm,
     else if (e.type == Stutter) { a = start - leadSeconds (e, bpm); b = start + (autoKnob (e, 9, 0.0) > 0.f ? 1.5 : 0.0); }
     else if (e.type == TapeStop) a = juce::jmin (b - 0.02, start + (double) autoKnob (e, 0, 0.0) * 0.001);
     else if (e.type == Delay) { const double d = stutterSlice (e.div, bpm); a = start + d; b = start + length + d * delayReps (e, bpm); }
+}
+
+// Alt efekt (EKLE) kuru sese değil, ana efektin ürettiği sese uygulanır: penceresi ana efektinkinden zincirlenir (Delay yankı kuyruğu dahil).
+// Reverse Reverb / Stutter alt efektleri kaynak kaydından hazırlandığı için kendi penceresini kullanır. Motorun (örnek cinsinden) zincirleriyle aynı.
+inline void modWindowSub (const Effect& par, int si, double bpm, double& a, double& b)
+{
+    modWindow (par, par.start, par.length, bpm, a, b);
+    for (int j = 0; j <= si && j < (int) par.subs.size(); ++j)
+    {
+        const auto& s = par.subs[(size_t) j];
+        if (s.type == ReverseReverb || s.type == Stutter) { if (j == si) modWindow (s, par.start, par.length, bpm, a, b); continue; }
+        if (s.muted) continue;
+        double sa = a, sb = b;
+        if (s.type == Delay) { const double d = stutterSlice (s.div, bpm); sa = a + d; sb = b + d * delayReps (s, bpm); }
+        else if (s.type == TapeStop) sa = juce::jmin (b - 0.02, a + (double) autoKnob (s, 0, 0.0) * 0.001);
+        if (j == si) { a = sa; b = sb; return; }
+        a = juce::jmin (a, sa); b = juce::jmax (b, sb);
+    }
 }
 
 // Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir), son MIDI çıkışı ve ayarlar burada durur.

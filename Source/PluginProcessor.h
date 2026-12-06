@@ -227,9 +227,10 @@ private:
         void run() override { owner.work (*this); }
         MadenciProcessor& owner;
     };
-    struct Play { const Prep* p; float gain; Mod mod; };
+    struct Grp { float g[2] = { 0.f, 0.f }; bool wr = false; };   // bir ana efektin o örnekteki ürettiği ses; alt efektler bunu değiştirir. wr: halka tamponuna yazılır (alt Delay / Tape Stop okur)
+    struct Play { const Prep* p; float gain; Mod mod; int gi = -1; };   // gi: alt efekt grubu (ana efektin ürettiği ses), -1 = alt efekti yok
     struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false;
-                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; };   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
+                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; int gi = -1; bool sub = false; };   // sub: alt efekt, kuru ses yerine grubun sesini (Grp::g) işler   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -244,6 +245,11 @@ private:
         std::vector<float> ring[2];   // Tape Stop: giriş geçmişi (mutlak örnek konumuyla indekslenir)
         juce::int64 ringMask = 0;
         PhoneChain phn[2];
+        std::vector<Grp> grp;
+        std::vector<float> sring[2];   // ana efektin ürettiği sesin geçmişi (alt Delay / Tape Stop buradan okur)
+        PitchShifter sps[2]; PhoneChain sphn[2]; Biquad sdk1[2], sdk2[2];   // alt efektlerin kendi durumu: ana efektinkilerle çakışmasın
+        int sthickId = -1;
+        bool sphoneOn = false, sdarkOn = false;
         Biquad dk1[2], dk2[2];   // Delay karanlık ses (2x alçak geçiren)
         bool phoneOn = false, darkOn = false;
         juce::SpinLock swLock;
@@ -254,6 +260,8 @@ private:
         int lastTick = 0, lastScan = 0;
         juce::int64 curBucket = -1;
         float curPeak = 0.f;
+        bool curPartial = false;   // dilim ortasında başlayan (başı duyulmadı) dilim: sessizlik sayılmaz
+        int silRun = 0;            // üst üste biten sessiz dilim sayısı (waveform silmek için kHyst'e ulaşmalı)
         int firstCh = 0, nCh = 0;
         std::atomic<bool> active { false };
     };

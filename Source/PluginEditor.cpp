@@ -223,10 +223,19 @@ void MadenciEditor::toggleFullscreen()
     fullBtn.setToggleState (go, juce::dontSendNotification);
     fullBtn.repaint();
 
-    applyNativeFullscreen();   // önce pencere (çerçeve + konum), sonra içerik boyutu; host bazen boyutu kendi ayarlar, o yüzden bir kez daha
-    if (go) { const auto a = d->totalArea; setSize (a.getWidth(), a.getHeight()); }
-    else setSize (savedW, savedH);
-    juce::Timer::callAfterDelay (150, [safe = juce::Component::SafePointer<MadenciEditor> (this)] { if (safe != nullptr) safe->applyNativeFullscreen(); });
+    // Sıra önemli: host (FL Studio) editor boyutu değişince pencereyi KENDİ sol-üst köşesinden büyütür (sağ-alta taşar).
+    // Bu yüzden önce editor boyutu, sonra pencere monitöre oturtulur; host'un geç gelen yeniden boyutlandırmalarına karşı birkaç kez tekrarlanır.
+    const auto area = d->totalArea;
+    if (go) setSize (area.getWidth(), area.getHeight());
+    else { applyNativeFullscreen(); setSize (savedW, savedH); }
+    applyNativeFullscreen();
+    for (int ms : { 60, 200, 500, 1000 })
+        juce::Timer::callAfterDelay (ms, [safe = juce::Component::SafePointer<MadenciEditor> (this), go, area]
+        {
+            if (safe == nullptr || safe->fullscreen != go) return;
+            if (go) safe->setSize (area.getWidth(), area.getHeight());   // aynı boyutsa etkisiz
+            safe->applyNativeFullscreen();
+        });
 }
 
 bool MadenciEditor::stepHistory (bool redo)
@@ -416,10 +425,11 @@ void MadenciEditor::refreshPanel()
 
 // Çalarken knob'da gösterilecek otomasyon değeri: motorun kullandığıyla aynı pencere / eğri (bkz. modWindow). false: efekt şu an etkin değil.
 // Önceden render edilen / efekt başında okunan kontroller (Oda, Mod, Tekrar, Reverb, Tape Stop) sabit noktadan okunur, motor da öyle.
-static bool autoShown (const Effect& x, int ki, double start, double length, double bpm, double now, double& out)
+static bool autoShown (const Effect& x, int ki, double start, double length, double bpm, double now, double& out, const Effect* par = nullptr, int si = -1)
 {
     double a, b;
-    modWindow (x, start, length, bpm, a, b);
+    if (par != nullptr) modWindowSub (*par, si, bpm, a, b);   // alt efekt: ana efektin ürettiği sesin penceresi
+    else modWindow (x, start, length, bpm, a, b);
     if (now < a || now > b) return false;
     double u = b > a ? (now - a) / (b - a) : 0.0;
     if ((x.type == ReverseReverb && (ki == 0 || ki == 5)) || (x.type == Stutter && (ki == 0 || ki == 9)) || (x.type == TapeStop && ki < 2))
@@ -462,7 +472,8 @@ void MadenciEditor::syncValues()
         {
             double v = 0.0;
             const bool has = hasCurve (x, ki);
-            c.k[(size_t) ki].setAuto (has, has && playing && autoShown (x, ki, e.start, e.length, bpm, now, v), v);
+            const bool live = has && playing && autoShown (x, ki, e.start, e.length, bpm, now, v, kind >= 0 ? &e : nullptr, kind);   // v önce hesaplanmalı: argüman sırası derleyiciye bağlı (MSVC sağdan sola) olduğundan setAuto içinde değil burada
+            c.k[(size_t) ki].setAuto (has, live, v);
         }
     }
 }
