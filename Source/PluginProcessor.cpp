@@ -378,7 +378,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
     if (mainCh < 1 || buffer.getNumChannels() < 1) return;   // Ek giriş kanalları (bus lane'leri) buffer'da ana kanallardan sonra gelir: dokunma
 
-    // Plugin Nap'i (host uyutması) atlatma denemesi: çıkışa ~-120 dBFS (duyulmaz) sürekli sinyal. Uyuyan plugin swell'i çalamaz / kaynağı yakalayamaz.
+    // Plugin Nap'i (host uyutması) atlatma denemesi: çıkışa ~-140 dBFS (duyulmaz) sürekli sinyal. Uyuyan plugin swell'i çalamaz / kaynağı yakalayamaz.
     // Giriş ile karar veren host'larda işe yaramaz: orada Nap'i host'tan kapatmak gerekir.
     auto keepAwake = [&]
     {
@@ -388,7 +388,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             for (int i = 0; i < n; ++i)
             {
                 napSeed ^= napSeed << 13; napSeed ^= napSeed >> 17; napSeed ^= napSeed << 5;
-                d[i] += ((float) (napSeed & 0xffff) * (1.f / 32768.f) - 1.f) * 1e-6f;
+                d[i] += ((float) (napSeed & 0xffff) * (1.f / 32768.f) - 1.f) * 1e-7f;
             }
         }
     };
