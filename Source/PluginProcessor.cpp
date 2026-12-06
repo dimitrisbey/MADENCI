@@ -349,7 +349,7 @@ juce::int64 MadenciProcessor::prepAfter (const Key& k) const
     return stutterTail (k);
 }
 
-// Harmony: bölgenin kaynağı (mono) -> perde izi (YIN) -> lead + akor tonlarında armoni sesleri (kendi perdesi / formantı / gecikmesi / konumu) -> stereo. Bkz. Harmony.h
+// Harmony: bölgenin kaynağı (mono) -> perde izi (YIN) -> akor tonlarında armoni sesleri (lead = kuru ses, render'a girmez) (kendi perdesi / formantı / gecikmesi / konumu) -> stereo. Bkz. Harmony.h
 std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderHarmony (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
     const auto n = k.n;

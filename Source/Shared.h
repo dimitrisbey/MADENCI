@@ -30,7 +30,7 @@ inline const FxInfo& fxInfo (int t)
         { "Delay",          0xff0a84ff, { { "Tekrar", 1.f, 8.f, 3.f, 1.f, " ×" }, { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 2, 0.4, 3.0 },
         // Telefon: Mod knob'u ile Phone / Radio / Walkie-Talkie / Amplifier karakterleri (Effect::mode)
         { "Telefon",        0xffffd60a, { { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 1, 1.0, 600.0 },
-        // Harmony: Voices (1..8) / Width (%) / Seviye; Humanize ve Scale kendi knob'larında. Bölgenin kaynağından önceden render edilir (lead + akor tonlarındaki armoni sesleri)
+        // Harmony: Voices (1..8) / Width (%) / Seviye; Humanize ve Scale kendi knob'larında. Bölgenin kaynağından önceden render edilir (sadece armoni sesleri; lead kuru sesten gelir)
         { "Harmony",        0xffff6b9d, { { "Voices", 1.f, 8.f, 3.f, 1.f }, { "Width", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 1.5, 12.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];

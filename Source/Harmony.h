@@ -2,7 +2,7 @@
 #include "PluginProcessor.h"
 
 // Harmony: kaynak bölgenin (mono) akort edilmiş armoni sesleri, worker thread'inde ÖNCEDEN render edilir.
-// Lead sesi olduğu gibi (ortada) çıkışta kalır; üstüne her armoni sesi eklenir. Her ses: notaya göre seçilen akor tonu (3'lü / 6'lı / 5'li / oktav), perdeyle birlikte hareket eden formant,
+// Lead = kuru ses (çıkışta zaten var); render sadece armoni seslerini üretir, üstüne eklenir. Her ses: notaya göre seçilen akor tonu (3'lü / 6'lı / 5'li / oktav), perdeyle birlikte hareket eden formant,
 // 8-40 ms insan gecikmesi, kendi panı. Armoni, lead'in GERÇEK perdesine göre kurulur (gam derecesi aralığı), vibrato ve akort kayması lead ile aynı gider.
 namespace harmony
 {
@@ -146,20 +146,30 @@ namespace harmony
     }
 
     // Lead notasının derecesine göre akor: majör I / V / IV, minör i / VII / iv / VI (hepsi majör ya da minör üçlü, eksilmiş akor yok).
-    // Ses v, akorun (kök, 3'lü, 5'li) tonlarından, aşağıdaki tercih sırasına göre v. tonu çalar: 3'lü yukarı, 6'lı aşağı, 5'li yukarı, 4'lü aşağı, oktavlar...
-    // Dönen: lead'e göre DERECE kaydırması. Tüm sesler aynı akorun tonu olduğundan sesler arası çarpışma (2'li, tritone) olmaz.
-    inline int harmOffset (int dg, int v, bool minor)
+    // Ses sayısına (V) göre hedef dağılım (derece kaydırması, - aşağı / + yukarı, +-7 = oktav): 2-4 seste bile hem kalın (aşağı) hem ince (yukarı, +7) ses var.
+    // Hedef, o anki akorun en yakın tonuna oturur (sesler aynı akorun tonu: 2'li / tritone çarpışması yok). Aynı hedef iki kez yazılırsa o parça çift seslendirilir (koro).
+    // En yüksek hedef +7 (oktav): ratio <= 2.0, sınırlara takılıp yanlış notaya düşen ses olmaz.
+    inline int harmOffset (int dg, int v, int V, bool minor)
     {
+        static const int T[8][8] = { { 2 }, { -5, 7 }, { -5, 2, 7 }, { -5, -3, 2, 7 }, { -5, -3, 2, 4, 7 }, { -7, -5, -3, 2, 4, 7 }, { -7, -5, -3, 2, 2, 4, 7 }, { -7, -5, -3, 2, 2, 4, 7, 7 } };
         static const int rMaj[7] = { 0, 4, 0, 3, 0, 3, 4 }, rMin[7] = { 0, 6, 0, 3, 0, 5, 6 };
-        static const int O[14] = { 2, -2, -5, 5, 4, -3, -4, 3, 7, -7, 9, -9, 11, -11 };
         const int d = ((dg % 7) + 7) % 7, r = (minor ? rMin : rMaj)[d];
-        int c = 0;
-        for (int i = 0; i < 14; ++i)
+        const int* t = T[juce::jlimit (1, 8, V) - 1];
+        int used[8] = {};
+        for (int i = 0; i <= juce::jmin (v, 7); ++i)
         {
-            const int e = (((d + O[i]) - r) % 7 + 7) % 7;
-            if (e == 0 || e == 2 || e == 4) { if (c == v) return O[i]; ++c; }
+            int best = 7; float bs = 1e9f;
+            for (int x = -7; x <= 7; ++x)
+            {
+                const int e = (((d + x) - r) % 7 + 7) % 7;
+                if (x == 0 || ! (e == 0 || e == 2 || e == 4)) continue;
+                float sc = (float) std::abs (x - t[i]);
+                for (int k = 0; k < i; ++k) if (used[k] == x && t[k] != t[i]) sc += 3.f;   // aynı notaya iki farklı parça düşmesin
+                if (sc < bs) { bs = sc; best = x; }
+            }
+            used[i] = best;
         }
-        return 7;
+        return used[juce::jmin (v, 7)];
     }
 
     inline float hash01 (std::uint32_t a, std::uint32_t b)
@@ -276,8 +286,8 @@ namespace harmony
         for (int i = 0; i < N; ++i) y[(size_t) i] /= juce::jmax (ws[(size_t) i], 0.05f);
     }
 
-    // src: mono bölge. Çıkış N = src + tailN örnek, stereo: lead (ortada, aynen) + armoni sesleri.
-    // voices 1..8, scaleIdx 0..23 (24 = otomatik), width / human 0..1 (width: stereo açıklık, human: zamanlama + perde dalgası).
+    // src: mono bölge. Çıkış N = src + tailN örnek, stereo: SADECE armoni sesleri. Lead = kuru ses, zaten çıkışta (render'a lead koymak onu ikinci kez ekleyip +6 dB yapıyor, armonileri bastırıyordu).
+    // voices 1..8, scaleIdx 0..23 (24 = otomatik), width / human 0..1 (width: stereo açıklık, human: zamanlama + perde dalgası + vibrato bağımsızlığı).
     inline void render (const std::vector<float>& srcIn, double sr, int voices, int scaleIdx, float width, float human, int tailN,
                         std::vector<float>& oL, std::vector<float>& oR)
     {
@@ -287,7 +297,6 @@ namespace harmony
         std::vector<float> src = srcIn, y;
         const int fe = juce::jmin (n / 2, (int) (0.003 * sr));
         for (int i = 0; i < fe; ++i) { const float g = (float) i / (float) fe; src[(size_t) i] *= g; src[(size_t) (n - 1 - i)] *= g; }
-        for (int i = 0; i < n; ++i) { oL[(size_t) i] = src[(size_t) i]; oR[(size_t) i] = src[(size_t) i]; }   // lead
         double se0 = 0.0;
         for (int i = 0; i < n; ++i) se0 += (double) src[(size_t) i] * src[(size_t) i];
         const float srcRms = (float) std::sqrt (se0 / (double) juce::jmax (1, n));
@@ -296,14 +305,14 @@ namespace harmony
         const int F = (int) tr.f0.size();
         const float med = medianF0 (tr);
         int nv = 0; for (float f : tr.f0) if (f > 0.f) ++nv;
-        if (med <= 0.f || nv < 5) return;   // perde bulunamadı: sadece lead (perdesiz kopyalar tarak süzgeci yapar)
+        if (med <= 0.f || nv < 5) return;   // perde bulunamadı: armoni yok (lead kuru sesten gelir)
         if (scaleIdx < 0 || scaleIdx > 23) scaleIdx = detectScale (tr);
         const int key = scaleIdx % 12; const bool minor = scaleIdx >= 12;
         const auto marks = pitchMarks (src, sr, tr, med);
 
         // kare başına nota ortalaması (doğal vibrato notayı kaydırmasın) -> gam derecesi; 4 kareden (40 ms) kısa dereceler komşuya katılır
         const int NONE = -1000000;
-        std::vector<float> mid ((size_t) F, 0.f), msm ((size_t) F, 0.f);
+        std::vector<float> mid ((size_t) F, 0.f), msm ((size_t) F, 0.f), dev ((size_t) F, 0.f);
         std::vector<int> dg ((size_t) F, NONE);
         for (int f = 0; f < F; ++f) if (tr.f0[(size_t) f] > 0.f) mid[(size_t) f] = 69.f + 12.f * std::log2 (tr.f0[(size_t) f] / 440.f);
         for (int f = 0; f < F; ++f)
@@ -314,6 +323,7 @@ namespace harmony
                 if (mid[(size_t) k] != 0.f && std::abs (mid[(size_t) k] - mid[(size_t) f]) < 1.5f) { s += mid[(size_t) k]; ++c; }
             msm[(size_t) f] = s / (float) c;
             dg[(size_t) f] = degOf (msm[(size_t) f], key, minor);
+            dev[(size_t) f] = juce::jlimit (-0.4f, 0.4f, mid[(size_t) f] - msm[(size_t) f]);   // lead'in vibratosu (yarım ses)
         }
         for (int f = 0; f < F;)
         {
@@ -327,12 +337,22 @@ namespace harmony
             f = e;
         }
 
-        // kare başına ses seviyesi: perdeli 1, perdesiz (tıslama / nefes) düşük: armoni sesleri sadece sesli harfleri taşır, ünsüzleri lead taşır
-        const float unvoicedGain = 0.12f;
-        std::vector<float> vg ((size_t) F);
+        // kare başına ses seviyesi: perdeli 1, perdesiz (ünsüz / nefes) 0.4. Sadece sesli harf taşıyan armoni robot gibi duyulur (gerçek koro ünsüzleri de söyler).
+        // Geçişler yumuşatılır (10 ms'lik sert açma-kapama = kapı sesi / robot)
+        const float unvoicedGain = 0.4f;
+        std::vector<float> vg ((size_t) F), vt ((size_t) F);
         for (int f = 0; f < F; ++f) vg[(size_t) f] = tr.f0[(size_t) f] > 0.f ? 1.f : unvoicedGain;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            for (int f = 0; f < F; ++f) vt[(size_t) f] = 0.25f * vg[(size_t) juce::jmax (0, f - 1)] + 0.5f * vg[(size_t) f] + 0.25f * vg[(size_t) juce::jmin (F - 1, f + 1)];
+            vg = vt;
+        }
 
-        const float smA = 1.f - std::exp (-1.f / 3.f), a0 = 0.7f / std::sqrt ((float) voices);
+        // armoni seviyesi: tüm seslerin toplamı (Seviye 1.0'da) lead ile aynı RMS civarı. Seviye 1.5'te ~ +3.5 dB
+        const float smA = 1.f - std::exp (-1.f / 4.f), a0 = 1.1f / std::sqrt ((float) voices);
+        // formant: perdeyi kısmen izler (fizyolojik: kadın/erkek farkı ~ perde farkının %25-35'i). Lead zaten tizse (>250 Hz) yukarı formant payı azalır (cüce / sincap sesi olmasın),
+        // aşağı yönde daha az iner (mağara sesi olmasın)
+        const float kUp = 0.34f - 0.16f * juce::jlimit (0.f, 1.f, (med - 130.f) / 180.f), kDn = 0.26f;
         std::vector<float> rf ((size_t) F, 1.f), fsv ((size_t) F, 1.f);
 
         for (int v = 0; v < voices; ++v)
@@ -340,31 +360,34 @@ namespace harmony
             const auto u = (std::uint32_t) v;
             const float detune = (hash01 (u, 2) * 2.f - 1.f) * (3.f + 10.f * human) / 1200.f;
             const float fsVar = 1.f + (hash01 (u, 7) * 2.f - 1.f) * (0.015f + 0.025f * human);
+            // her sesin vibratosu lead'inkinden farklı derinlik / faz taşır (hepsi aynı vibratoyla = kilitli, yapay)
+            const float sv = 0.5f + 0.5f * human, va = 1.f + (hash01 (u, 5) * 2.f - 1.f) * 0.5f * sv;
+            const int vd = (int) std::lround (hash01 (u, 6) * 4.f * sv);
+            float ssum = 0.f; int scnt = 0;
             { float ssh = 0.f, last = 0.f; bool init = false;
               for (int f = 0; f < F; ++f)
               {
                   if (dg[(size_t) f] != NONE)
                   {
                       const int g0 = dg[(size_t) f];
-                      const float sh = degMidi (g0 + harmOffset (g0, v, minor), key, minor) - degMidi (g0, key, minor);   // lead'e göre gam aralığı (yarım ses)
+                      const float sh = degMidi (g0 + harmOffset (g0, v, voices, minor), key, minor) - degMidi (g0, key, minor);   // lead'e göre gam aralığı (yarım ses)
                       if (! init) { ssh = sh; init = true; } else ssh += smA * (sh - ssh);
-                      last = ssh;
+                      last = ssh; ssum += last; ++scnt;
                   }
-                  rf[(size_t) f] = juce::jlimit (0.5f, 2.2f, std::pow (2.f, last / 12.f + detune));
-                  fsv[(size_t) f] = juce::jlimit (0.82f, 1.22f, std::pow (2.f, 0.3f * last / 12.f) * fsVar);   // formant perdenin ~%30'u kadar izler
+                  const float vib = va * dev[(size_t) juce::jlimit (0, F - 1, f - vd)] - dev[(size_t) f];
+                  rf[(size_t) f] = juce::jlimit (0.5f, 2.2f, std::pow (2.f, (last + vib) / 12.f + detune));
+                  fsv[(size_t) f] = juce::jlimit (0.82f, 1.22f, std::pow (2.f, (last > 0.f ? kUp : kDn) * last / 12.f) * fsVar);
               } }
+            const float sm = scnt > 0 ? ssum / (float) scnt : 0.f;   // sesin ortalama kayması (yarım ses)
 
             psola (src, marks, tr, rf, fsv, sr, 3.f + 8.f * human, 0.4 + 0.8 * (double) hash01 (u, 9), 6.28 * (double) hash01 (u, 10), 1.5 + 2.0 * (double) hash01 (u, 11), 6.28 * (double) hash01 (u, 12), N, y);
 
-            // aynı RMS'e getir (kaynağa göre), sonra perdesiz kapısı + EQ
-            double ve = 0.0;
-            for (int i = 0; i < n; ++i) ve += (double) y[(size_t) i] * y[(size_t) i];
-            const float vr = (float) std::sqrt (ve / (double) juce::jmax (1, n));
-            const float lv = a0 * std::pow (10.f, (hash01 (u, 4) * 2.f - 1.f) * human * 1.5f / 20.f) * (vr > 1e-9f ? juce::jlimit (0.3f, 3.f, srcRms / vr) : 1.f);
-
-            Biquad hp, tame, hi, top;
+            // EQ: tiz sesler cılız / burunsu duyulur -> gövde (380 Hz) ekle, 3.3 kHz kes. Pes sesler boğuk -> gövdeyi azalt, sunuşu (3.3 kHz) koru
+            const float up = juce::jlimit (0.f, 1.f, sm / 12.f), dn = juce::jlimit (0.f, 1.f, -sm / 9.f);
+            Biquad hp, body, tame, hi, top;
             hp.set (true, 70.0, sr);
-            tame.setPeak (3300.0, 0.8, -2.0, sr);
+            body.setPeak (380.0, 0.7, 2.5 * up - 1.5 * dn, sr);
+            tame.setPeak (3300.0, 0.8, -2.0 - 2.0 * up + 1.5 * dn, sr);
             hi.setPeak (6500.0, 0.7, -3.0, sr);   // lead'in arkasına yerleşsin, tıslama öne çıkmasın
             if (10000.0 < 0.45 * sr) top.set (false, 10000.0, sr);
             for (int i = 0; i < N; ++i)
@@ -372,8 +395,15 @@ namespace harmony
                 const float pos = juce::jlimit (0.f, (float) F - 1.f, (float) ((double) (i - tr.off) / (double) tr.hop));
                 const int k0 = (int) pos, k1 = juce::jmin (F - 1, k0 + 1);
                 const float gate = vg[(size_t) k0] + (vg[(size_t) k1] - vg[(size_t) k0]) * (pos - (float) k0);
-                y[(size_t) i] = top.process (hi.process (tame.process (hp.process (y[(size_t) i] * gate))));
+                y[(size_t) i] = top.process (hi.process (tame.process (body.process (hp.process (y[(size_t) i] * gate)))));
             }
+
+            // seviye: kapı + EQ SONRASI RMS'i kaynağa göre ayarla (önceden ölçmek perdesiz kısmı ve EQ'yu hesaba katmıyordu). Tiz sesler biraz kısık (gerçek korolarda öyle)
+            double ve = 0.0;
+            for (int i = 0; i < n; ++i) ve += (double) y[(size_t) i] * y[(size_t) i];
+            const float vr = (float) std::sqrt (ve / (double) juce::jmax (1, n));
+            const float reg = std::pow (10.f, -0.2f * juce::jmax (0.f, sm - 4.f) / 20.f);
+            const float lv = a0 * reg * std::pow (10.f, (hash01 (u, 4) * 2.f - 1.f) * human * 1.5f / 20.f) * (vr > 1e-9f ? juce::jlimit (0.2f, 5.f, srcRms / vr) : 1.f);
 
             // konum: sırayla sağ / sol, dışa doğru; Width 0 = hepsi ortada
             const float side = (v & 1) ? -1.f : 1.f, pan = juce::jlimit (-0.95f, 0.95f, side * width * (0.3f + 0.2f * (float) (v / 2)));
