@@ -202,9 +202,14 @@ inline double effBpm (double host) { return host >= 20.0 ? host : 120.0; }   // 
 
 // Stutter: tek tekrarın süresi, tekrar sayısı (toplam ön süre 8 sn'yi geçmez)
 inline double stutterSlice (int div, double bpm) { return 60.0 / bpm * noteDef (div).beats; }
+// Eklenti sabit kLookSec gecikme (PDC) bildirir: host sesi bu kadar ÖNDEN verir, swell / stutter ileriye bakılarak canlı üretilir (tarama yok).
+// Tekrar sayısı: tekrarlar + kaynak dilimi + güvenlik payı bu süreye sığmalı.
+constexpr double kLookSec = 3.0, kLookMargin = 0.15;
 inline int stutterReps (const Effect& e, double bpm)   // tekrarlar vokalden ÖNCE çalınıp önceden render edilir: değer eğrinin başlangıcından okunur
 {
-    return juce::jlimit (1, juce::jmax (1, (int) (8.0 / stutterSlice (e.div, bpm))), juce::roundToInt (autoKnob (e, 0, 0.0)));
+    const double sl = stutterSlice (e.div, bpm), n = juce::jmin (e.length, sl);
+    (void) n;
+    return juce::jlimit (1, juce::jmax (1, (int) (8.0 / sl)), juce::roundToInt (autoKnob (e, 0, 0.0)));
 }
 
 // Delay: yankı sayısı (son yankı en çok 7 sn geride: giriş geçmişi halka tamponu 8 sn)
@@ -251,7 +256,7 @@ inline juce::File cacheDir()
 // Tüm instance'lar için ortak ayarlar
 struct Settings
 {
-    std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı MMC ile kendiliğinden tara
+    std::atomic<bool> autoPrime { false };   // efekt değişince kaynağı MMC ile kendiliğinden tara
     std::atomic<double> syncMs { 0.0 };     // imleç gecikmesi: ses cihazı + host tamponu kadar geriden gösterilir
     std::atomic<int> colourMode { 0 };      // DAW track renkleri: 0 kapalı, 1 tam, 2 kısmi (sadece sol başlık)
     static Settings& get() { static Settings s; return s; }
@@ -267,7 +272,7 @@ private:
         for (auto& l : juce::StringArray::fromLines (cacheDir().getChildFile ("settings.txt").loadFileAsString()))
         {
             const auto k = l.upToFirstOccurrenceOf ("=", false, false), v = l.fromFirstOccurrenceOf ("=", false, false);
-            if (k == "auto") autoPrime = v.getIntValue() != 0;
+            
             if (k == "sync") syncMs = juce::jlimit (0.0, 1000.0, v.getDoubleValue());
             if (k == "color") colourMode = juce::jlimit (0, 2, v.getIntValue());
         }

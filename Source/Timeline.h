@@ -204,6 +204,7 @@ public:
     // İmlecin gösterdiği (DUYULAN) konum: host'un işlediği konum değil, ses cihazı gecikmesi kadar geride
     double shownTime() const
     {
+        if (phDrag) return phT;
         if (ownTrack->isPlaying()) return clock;
         return pendingValid ? pendingT : ownTrack->playTime.load();
     }
@@ -505,8 +506,19 @@ public:
         FxHistory::get().beginGesture();   // mouseUp'a kadar (Alt+kopya, taşıma, boyut, fade) tek Undo işlemi
         grabKeyboardFocus();
         auto h = hitTest (e.getPosition());
-        dragMode = 0; panning = false; scrubbing = false; rangeDrag = false; emptyClick = false; marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
+        dragMode = 0; panning = false; scrubbing = false; rangeDrag = false; emptyClick = false; marquee = false; mqPending = false; collapseOnUp = false; phDrag = false; dragItems.clear();
         const bool addMod = e.mods.isShiftDown() || e.mods.isCtrlDown() || e.mods.isCommandDown();
+
+        if (! e.mods.isPopupMenu() && e.y < 15)   // çizginin tepesindeki tutamaç: sürükle = konumu oynat (cetvel sürüklemelerinden önce yakalanır)
+        {
+            const float px = (float) timeToX (shownTime());
+            if (px >= (float) headerW && px <= (float) getWidth() && std::abs ((float) e.x - px) <= 8.f)
+            {
+                phDrag = true; phT = juce::jmax (0.0, xToTime (e.x));
+                repaint();
+                return;
+            }
+        }
 
         if (e.x < headerW && e.y >= rulerH)   // sol başlık: efekt ikonu (tık = git, sağ tık = menü) ya da track'i sürükleyip sırala
         {
@@ -625,6 +637,7 @@ public:
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (phDrag) { phT = juce::jmax (0.0, xToTime (juce::jlimit (headerW, getWidth(), e.x))); repaint(); return; }
         if (rangeDrag)
         {
             if (! rulerMoved && std::abs (e.x - panX0) < 4) return;
@@ -731,7 +744,8 @@ public:
 
     void mouseUp (const juce::MouseEvent& e) override
     {
-        if (rangeDrag) { if (! rulerMoved) seekTo (xToTime (e.x)); }
+        if (phDrag) { phDrag = false; seekTo (phT); }
+        else if (rangeDrag) { if (! rulerMoved) seekTo (xToTime (e.x)); }
         else if (scrubbing) { if (! rulerMoved) seekTo (xToTime (e.x)); }
         else if (mqPending && ! marquee && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
         else if (collapseOnUp && dragMode != 0 && ! e.mouseWasDraggedSinceMouseDown()) select (dragTrack, dragId);       // grup içinde sürüklemeden tık: tek seçim
@@ -745,8 +759,9 @@ public:
     {
         const auto h = hitTest (e.getPosition());
         const bool ruler = e.y < rulerH && e.x >= headerW;
+        const bool grip = e.y < 15 && std::abs ((float) e.x - (float) timeToX (shownTime())) <= 8.f && e.x >= headerW;
         const bool head = e.x < headerW && e.y >= rulerH;
-        setMouseCursor (h.part >= 2 ? juce::MouseCursor::LeftRightResizeCursor
+        setMouseCursor (grip ? juce::MouseCursor::DraggingHandCursor : h.part >= 2 ? juce::MouseCursor::LeftRightResizeCursor
                         : head ? (headerHit (e.getPosition()).id >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::UpDownResizeCursor)
                         : ruler ? (e.y < rulerH / 2 ? juce::MouseCursor::IBeamCursor : juce::MouseCursor::PointingHandCursor) : juce::MouseCursor::NormalCursor);
     }
@@ -814,8 +829,8 @@ private:
     std::function<void()> afterJob, waitFn;   // tarama bitince (hazırlıklar üretilince) yapılacak iş
     juce::uint32 waitMin = 0, waitDeadline = 0;
     int dragId = -1, dragMode = 0, panX0 = 0, panY0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası, 5 fade-in, 6 fade-out
-    bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false, rulerMoved = false;
-    double panPps0 = 0, rulerAnchor = 0, pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
+    bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false, rulerMoved = false, phDrag = false;
+    double phT = 0.0, panPps0 = 0, rulerAnchor = 0, pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     double clock = 0.0, clkOff = 0.0, clkWall = 0.0, clkPt = 0.0;
     juce::uint32 lastEditMs = 0, audStart = 0, cool = 0, pendingMs = 0, playDeadline = 0, lastSpaceMs = 0;
     bool playArmed = false, spaceDown = false;   // playArmed: Play, host Locate'i uygulayana kadar bekliyor
@@ -1023,7 +1038,7 @@ private:
         }
         // Host Locate'i uyguladı (hedefe vardı) ya da bizden bağımsız başka yere gitti (DAW'da elle taşındı): artık host konumu gösterilir.
         // Bu yön SADECE gösterimi günceller, MIDI göndermez: DAW -> plugin -> DAW döngüsü oluşamaz.
-        if (pendingValid && ! scrubbing)
+        if (pendingValid && ! scrubbing && ! phDrag)
         {
             const double pt = ownTrack->playTime.load();
             if (atPending() || (pt != pendingSnap && now - pendingMs > 300)) pendingValid = false;
@@ -1415,9 +1430,14 @@ private:
 
         juce::Colour tc;
         const bool tint = trackColour (tr, tc), fullTint = tint && Settings::get().colourMode.load() == 1;   // 1 tam (başlık + içi), 2 kısmi (sadece başlık)
-        const auto ink = tint ? (tc.getPerceivedBrightness() > 0.6f ? juce::Colour (0xff111113) : juce::Colours::white) : Pal::text;
+        const auto ink = tint ? (tc.interpolatedWith (juce::Colours::black, 0.35f).getPerceivedBrightness() > 0.6f ? juce::Colour (0xff111113) : juce::Colours::white) : Pal::text;
         const bool dragged = dragMode == 4 && tr == dragTrack;   // sürüklenen kanal belirgin
-        g.setColour (tint ? (dragged ? tc.brighter (0.25f) : tc) : dragged ? Pal::card : Pal::panel);
+        if (tint)   // track bilgisi: soldan renk, sağa doğru siyaha gradient
+        {
+            const auto c0 = dragged ? tc.brighter (0.25f) : tc;
+            g.setGradientFill (juce::ColourGradient (c0, (float) head.getX(), 0.f, c0.interpolatedWith (juce::Colours::black, 0.78f), (float) head.getRight(), 0.f, false));
+        }
+        else g.setColour (dragged ? Pal::card : Pal::panel);
         g.fillRect (head);
         g.setColour (Pal::line);
         g.drawVerticalLine (head.getRight() - 1, (float) head.getY(), (float) head.getBottom());
@@ -1449,8 +1469,9 @@ private:
         }
 
         auto laneCol = index % 2 ? Pal::lane.brighter (0.015f) : Pal::lane;
-        if (fullTint) laneCol = laneCol.interpolatedWith (tc, 0.17f);
-        g.setColour (laneCol);
+        if (fullTint)   // track listesi: sol baştan renk, sağa doğru koyu lane rengine sönen gradient
+            g.setGradientFill (juce::ColourGradient (laneCol.interpolatedWith (tc, 0.30f), (float) r.getX(), 0.f, laneCol.interpolatedWith (tc, 0.03f), (float) r.getRight(), 0.f, false));
+        else g.setColour (laneCol);
         g.fillRect (r);
         g.setColour (Pal::line);
         g.drawHorizontalLine (r.getBottom() - 1, 0.f, (float) getWidth());

@@ -250,6 +250,7 @@ private:
         std::shared_ptr<const PrepSet> swPub = std::make_shared<PrepSet>(), swCur = swPub;
         std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
         std::atomic<int> refreshTick { 0 };
+        std::atomic<juce::int64> head { -1 }, runStartA { 0 };   // ring: son yazılan ham örnek / bu oynatmanın ilk örneği (worker ring'i buna göre okur)
         int lastTick = 0;
         juce::int64 curBucket = -1;
         float curPeak = 0.f;
@@ -260,6 +261,7 @@ private:
 
     double sr = 44100.0, bpmHost = 0.0;
     juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0;
+    juce::int64 Ld = 0;   // bildirilen gecikme (örnek) = kLookSec
     bool hasExpected = false, hostNamed = false;
     std::atomic<bool> isMaster { false };   // master bus'a atıldı: yok sayılır
     int clickLeft = 0, clickLen = 1;
@@ -274,6 +276,7 @@ private:
     void resetDsp();
     void work (juce::Thread&);
     void refreshPreps (Lane&);
+    bool readSrc (Lane&, juce::int64 s, juce::int64 n, float* dst);   // ring'den mono kaynak (worker)
     std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
     std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
 

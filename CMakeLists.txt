@@ -25,7 +25,7 @@ juce_add_plugin(MADENCI
     COPY_PLUGIN_AFTER_BUILD FALSE
     VST3_CATEGORIES Fx)
 
-juce_add_binary_data(MadenciAssets SOURCES Assets/RussoOne.ttf)
+juce_add_binary_data(MadenciAssets SOURCES Assets/LEVIBRUSH.ttf)
 
 target_sources(MADENCI PRIVATE
     Source/PluginProcessor.cpp

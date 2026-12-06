@@ -502,10 +502,10 @@ void MadenciEditor::paint (juce::Graphics& g)
     g.setColour (Pal::line);
     g.drawHorizontalLine (barR.getBottom() - 1, 0.f, (float) getWidth());
 
-    // logo: sadece yazı, gömülü Russo One fontu
-    static const juce::Typeface::Ptr tf = juce::Typeface::createSystemTypefaceFor (BinaryData::RussoOne_ttf, BinaryData::RussoOne_ttfSize);
+    // logo: sadece yazı, gömülü LEVIBRUSH fontu
+    static const juce::Typeface::Ptr tf = juce::Typeface::createSystemTypefaceFor (BinaryData::LEVIBRUSH_ttf, BinaryData::LEVIBRUSH_ttfSize);
     g.setFont (juce::Font (juce::FontOptions (tf).withHeight (26.f)).withExtraKerningFactor (0.12f));
-    g.setGradientFill (juce::ColourGradient (juce::Colours::white, 18.f, 14.f, Pal::wave, 18.f, 42.f, false));
+    g.setGradientFill (juce::ColourGradient (juce::Colour (0xffff5a4d), 18.f, 14.f, juce::Colour (0xffa80a14), 18.f, 42.f, false));
     g.drawText ("MADENCI", 18, 12, 150, 32, juce::Justification::centredLeft, false);
 }
 
