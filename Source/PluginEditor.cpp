@@ -17,6 +17,7 @@ struct AutoEditor : juce::Component
     std::shared_ptr<TrackState> st;
     int id;
     int kind;   // 0 pan, 1 seviye, 2 dry/wet
+    int sub;    // -1 ana efekt, >= 0 alt efekt
     bool isPan;
     juce::Colour col;
     float v[kPanN] = {};
@@ -25,9 +26,9 @@ struct AutoEditor : juce::Component
     static const float* src (const Effect& e, int kind) { return kind == 0 ? e.pan : kind == 1 ? e.lvl : e.wc; }
     static float* dst (Effect& e, int kind) { return kind == 0 ? e.pan : kind == 1 ? e.lvl : e.wc; }
 
-    AutoEditor (std::shared_ptr<TrackState> s, const Effect& e, int k) : st (std::move (s)), id (e.id), kind (k), isPan (k == 0), col (fxInfo (e.type).colour)
+    AutoEditor (std::shared_ptr<TrackState> s, const Effect& e, int k, int sb) : st (std::move (s)), id (e.id), kind (k), sub (sb), isPan (k == 0), col (fxInfo ((sb >= 0 ? e.subs[(size_t) sb] : e).type).colour)
     {
-        std::copy (src (e, k), src (e, k) + kPanN, v);
+        std::copy (src (sb >= 0 ? e.subs[(size_t) sb] : e, k), src (sb >= 0 ? e.subs[(size_t) sb] : e, k) + kPanN, v);
         setSize (360, 200);
     }
 
@@ -90,7 +91,11 @@ struct AutoEditor : juce::Component
 
     void push()
     {
-        editEffect (st, id, [this] (Effect& f) { std::copy (std::begin (v), std::end (v), dst (f, kind)); });
+        editEffect (st, id, [this] (Effect& f)
+        {
+            if (sub >= (int) f.subs.size()) return;
+            std::copy (std::begin (v), std::end (v), dst (sub >= 0 ? f.subs[(size_t) sub] : f, kind));
+        });
         repaint();
     }
 };
@@ -137,56 +142,12 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     scanBtn.onClick = [this] { if (timeline.busy()) timeline.cancelJob(); else timeline.scanView(); };
     addAndMakeVisible (scanBtn);
 
-    // efekt kontrolleri (sağdan kayan kart)
+    // efekt kontrolleri (sağdan kayan kartlar)
     addChildComponent (panel);
-    for (int i = 0; i < 3; ++i) panel.k[i].onValueChange = [this, i] { applyParam (i, (float) panel.k[i].getValue()); };
-    panel.k[3].onValueChange = [this]
+    panel.onClose = [this] (int ci)
     {
-        std::shared_ptr<TrackState> t; Effect e;
-        const float v = (float) panel.k[3].getValue();
-        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [v] (Effect& f) { f.fanDepth = v; });
+        juce::MessageManager::callAsync ([w = juce::Component::SafePointer<MadenciEditor> (this), ci] { if (w != nullptr) w->removeCard (ci); });   // kart kendi tıklamasında silinmesin
     };
-    for (int i = 0; i < kNumNotes; ++i) { if (i < kNumBasicNotes) panel.notes.items.add (noteDef (i).name); panel.fanNotes.items.add (noteDef (i).name); }
-    panel.notes.label = "HIZ";
-    panel.fanNotes.label = "FAN";
-    panel.notes.onPick = [this] (int d)
-    {
-        std::shared_ptr<TrackState> t; Effect e;
-        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [d] (Effect& f) { f.div = d; });
-    };
-    panel.fanNotes.onPick = [this] (int d)
-    {
-        std::shared_ptr<TrackState> t; Effect e;
-        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [d] (Effect& f) { f.fanDiv = d; });
-    };
-    panel.k[4].onValueChange = [this]
-    {
-        std::shared_ptr<TrackState> t; Effect e;
-        const float v = (float) panel.k[4].getValue() * 0.01f;
-        if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [v] (Effect& f) { f.panPos = v; });
-    };
-    panel.k[4].fmt = [] (double v)
-    {
-        const int a = juce::roundToInt (std::abs (v));
-        return a == 0 ? juce::String ("C") : juce::String (v < 0 ? "L " : "R ") + juce::String (a) + "%";
-    };
-
-    auto bindFx = [this] (int ki, std::function<void (Effect&, float)> fn)
-    {
-        panel.k[ki].onValueChange = [this, ki, fn]
-        {
-            std::shared_ptr<TrackState> t; Effect e;
-            const float v = (float) panel.k[ki].getValue();
-            if (timeline.getSelected (t, e)) timeline.modify (t, e.id, [fn, v] (Effect& f) { fn (f, v); });
-        };
-    };
-    bindFx (5, [] (Effect& f, float v) { f.mode = juce::jlimit (0, 3, juce::roundToInt (v)); });
-    bindFx (6, [] (Effect& f, float v) { f.wet = juce::jlimit (0.f, 1.f, v * 0.01f); });
-    bindFx (7, [] (Effect& f, float v) { f.pingPong = v > 0.5f; });
-    bindFx (8, [] (Effect& f, float v) { f.fanSmooth = v; });
-    panel.k[5].fmt = [] (double v) { return juce::String (kRevModeNames[juce::jlimit (0, 3, juce::roundToInt (v))]); };
-    panel.k[7].fmt = [] (double v) { return TR (v > 0.5 ? "AÇIK" : "KAPALI"); };
-    panel.k[7].toggle = true;
 
     for (auto* l : { &status, &timeLabel }) addAndMakeVisible (l);
     status.setJustificationType (juce::Justification::centredRight);
@@ -238,29 +199,96 @@ void MadenciEditor::showToast (const juce::String& m)
     toastUntil = juce::Time::getMillisecondCounter() + 6000;
 }
 
-void MadenciEditor::openAuto (int kind, juce::Component& src)
+void MadenciEditor::openAuto (int kind, juce::Component& src, int sub)
 {
     std::shared_ptr<TrackState> t; Effect e;
-    if (timeline.getSelected (t, e))
-        juce::CallOutBox::launchAsynchronously (std::make_unique<AutoEditor> (t, e, kind), src.getScreenBounds(), nullptr);
+    if (timeline.getSelected (t, e) && sub < (int) e.subs.size())
+        juce::CallOutBox::launchAsynchronously (std::make_unique<AutoEditor> (t, e, kind, sub), src.getScreenBounds(), nullptr);
 }
 
-void MadenciEditor::applyParam (int idx, float v)
+void MadenciEditor::editCard (int ci, const std::function<void (Effect&)>& fn)
 {
     std::shared_ptr<TrackState> t; Effect e;
-    if (timeline.getSelected (t, e))
-        timeline.modify (t, e.id, [idx, v] (Effect& f) { setParam (f, idx, v); });
+    if (ci < 0 || ci >= (int) cardMap.size() || ! timeline.getSelected (t, e)) return;
+    const int kind = cardMap[(size_t) ci];
+    timeline.modify (t, e.id, [kind, fn] (Effect& f)
+    {
+        if (kind < 0) fn (f);   // ana efekt ya da FAN katmanı (FAN alanları ana efektte durur)
+        else if (kind < (int) f.subs.size()) fn (f.subs[(size_t) kind]);
+    });
 }
 
-// Seçime göre kartın içeriği ve görünen bölümleri; seçim yoksa kart (içeriğini koruyarak) çıkar
+void MadenciEditor::removeCard (int ci)
+{
+    if (ci < 0 || ci >= (int) cardMap.size() || cardMap[(size_t) ci] == -1) return;   // ana efektin çarpısı yok
+    const int kind = cardMap[(size_t) ci];
+    if (kind == -2) editCard (ci, [] (Effect& f) { f.fan = false; });
+    else
+    {
+        std::shared_ptr<TrackState> t; Effect e;
+        if (timeline.getSelected (t, e) && kind < (int) e.subs.size())
+            timeline.modify (t, e.id, [kind] (Effect& f) { if (kind < (int) f.subs.size()) f.subs.erase (f.subs.begin() + kind); });
+    }
+    refreshPanel();
+}
+
+// Kartın knob / çip geri çağrıları: kartın hangi efekte baktığı editCard'da, çağrı anında bulunur (kart sırası değişse de doğru efekt)
+void MadenciEditor::bindCard (int ci)
+{
+    auto& c = *panel.cards[(size_t) ci];
+    auto bind = [this, ci, &c] (int ki, std::function<void (Effect&, float)> fn)
+    {
+        c.k[ki].onValueChange = [this, ci, ki, fn]
+        {
+            const float v = (float) panel.cards[(size_t) ci]->k[ki].getValue();
+            editCard (ci, [fn, v] (Effect& f) { fn (f, v); });
+        };
+    };
+    for (int i = 0; i < 3; ++i) bind (i, [i] (Effect& f, float v) { setParam (f, i, v); });
+    bind (3, [] (Effect& f, float v) { f.fanDepth = v; });
+    bind (4, [] (Effect& f, float v) { f.panPos = v * 0.01f; });
+    bind (5, [] (Effect& f, float v) { f.mode = juce::jlimit (0, 3, juce::roundToInt (v)); });
+    bind (6, [] (Effect& f, float v) { f.wet = juce::jlimit (0.f, 1.f, v * 0.01f); });
+    bind (7, [] (Effect& f, float v) { f.pingPong = v > 0.5f; });
+    bind (8, [] (Effect& f, float v) { f.fanSmooth = v; });
+    bind (9, [] (Effect& f, float v) { f.reverb = juce::jlimit (0.f, 1.f, v * 0.01f); });
+    bind (10, [] (Effect& f, float v) { f.dark = v > 0.5f; });
+    c.notes.onPick = [this, ci] (int d) { editCard (ci, [d] (Effect& f) { f.div = d; }); };
+    c.fanNotes.onPick = [this, ci] (int d) { editCard (ci, [d] (Effect& f) { f.fanDiv = d; }); };
+    c.k[4].fmt = [] (double v)
+    {
+        const int a = juce::roundToInt (std::abs (v));
+        return a == 0 ? juce::String ("C") : juce::String (v < 0 ? "L " : "R ") + juce::String (a) + "%";
+    };
+    c.k[5].fmt = [] (double v) { return juce::String (kRevModeNames[juce::jlimit (0, 3, juce::roundToInt (v))]); };
+    c.k[7].fmt = [] (double v) { return TR (v > 0.5 ? "AÇIK" : "KAPALI"); };
+    c.k[10].fmt = c.k[7].fmt;
+    c.k[7].toggle = c.k[10].toggle = true;
+    c.k[7].setScrollWheelEnabled (false);
+    c.k[10].setScrollWheelEnabled (false);
+    for (int i = 0; i < kNumNotes; ++i) { if (i < kNumBasicNotes) c.notes.items.add (noteDef (i).name); c.fanNotes.items.add (noteDef (i).name); }
+    c.fanNotes.label = "FAN";
+}
+
+// Seçime göre kartlar ve görünen bölümleri; seçim yoksa kartlar (içeriğini koruyarak) çıkar
 void MadenciEditor::refreshPanel()
 {
     std::shared_ptr<TrackState> t; Effect e;
-    if (! timeline.getSelected (t, e) || timeline.selectionCount() > 1) { panel.slideOut(); return; }   // çoklu seçimde kart kapalı
+    if (! timeline.getSelected (t, e) || timeline.selectionCount() > 1) { shownId = -1; panel.slideOut(); return; }   // çoklu seçimde kartlar kapalı
 
-    const auto& fi = fxInfo (e.type);
-    panel.accent = juce::Colour (fi.colour);
-    panel.title.setText (TR (fi.name) + "   " + t->displayName(), juce::dontSendNotification);
+    // kartlar: ana efekt, (FAN katmanı), EKLE ile eklenenler
+    cardMap.clear();
+    cardMap.push_back (-1);
+    if (e.fan && e.type != Fan) cardMap.push_back (-2);
+    for (int j = 0; j < (int) e.subs.size(); ++j) cardMap.push_back (j);
+    const int n = (int) cardMap.size();
+    const int before = (int) panel.cards.size();
+    panel.resizeCards (n);
+    for (int ci = before; ci < n; ++ci) bindCard (ci);
+    if (e.id != shownId) panel.last = 0;          // başka efekt: ana efektin kartından başla
+    else if (n > shownCount) panel.last = n - 1;  // yeni kart eklendi: öne gelsin
+    shownId = e.id; shownCount = n;
+
     auto setup = [] (Knob& k, const ParamDef& d, juce::Colour col)
     {
         k.col = col;
@@ -272,60 +300,85 @@ void MadenciEditor::refreshPanel()
         k.decimals = d.step >= 1.f ? 0 : d.step >= 0.1f ? 1 : 2;
         k.suffix = d.unit != nullptr ? TR (d.unit) : juce::String();
     };
-    for (int i = 0; i < 3; ++i)
+    static const ParamDef panDef { "Pan", -100.f, 100.f, 0.f, 1.f };
+    const auto fanCol = juce::Colour (fxInfo (Fan).colour);
+
+    for (int ci = 0; ci < n; ++ci)
     {
-        panel.k[i].setVisible (i < fi.n);
-        if (i < fi.n) setup (panel.k[i], fi.p[i], panel.accent);
+        auto& c = *panel.cards[(size_t) ci];
+        const int kind = cardMap[(size_t) ci];
+        const bool fanCard = kind == -2;
+        const Effect& x = kind >= 0 ? e.subs[(size_t) kind] : e;
+        const auto& fi = fxInfo (x.type);
+        const bool showFan = fanCard || x.type == Fan;   // Fan tipi efektin kendi FAN'ı kendi kartında
+        c.accent = fanCard ? fanCol : juce::Colour (fi.colour);
+        c.title.setText (fanCard ? juce::String ("FAN") : TR (fi.name) + (kind == -1 ? "   " + t->displayName() : juce::String()), juce::dontSendNotification);
+        c.close.setVisible (kind != -1);
+        for (int i = 0; i < 3; ++i)
+        {
+            c.k[i].setVisible (! fanCard && i < fi.n);
+            if (! fanCard && i < fi.n) setup (c.k[i], fi.p[i], c.accent);
+        }
+        for (auto& kn : c.k) kn.onRightClick = nullptr;
+        if (! fanCard)
+        {
+            const int li = fi.n - 1;   // Seviye her efektin son kontrolü
+            c.k[li].onRightClick = [this, ci, li, kind] { openAuto (1, panel.cards[(size_t) ci]->k[li], kind); };
+            c.k[4].onRightClick = [this, ci, kind] { openAuto (0, panel.cards[(size_t) ci]->k[4], kind); };
+            c.k[6].onRightClick = [this, ci, kind] { openAuto (2, panel.cards[(size_t) ci]->k[6], kind); };
+        }
+        c.k[3].setVisible (showFan);
+        setup (c.k[3], kFanDepth, fanCol);
+        c.k[4].setVisible (! fanCard);
+        setup (c.k[4], panDef, c.accent);
+        c.k[5].setVisible (! fanCard && x.type == ReverseReverb);
+        setup (c.k[5], kRevMode, c.accent);
+        c.k[6].setVisible (! fanCard);
+        setup (c.k[6], kDryWet, c.accent);
+        c.k[7].setVisible (! fanCard && x.type == Delay);
+        setup (c.k[7], kPingPong, c.accent);
+        c.k[8].setVisible (showFan);
+        setup (c.k[8], kFanSmooth, fanCol);
+        c.k[8].setSkewFactorFromMidPoint (40.0);
+        c.k[9].setVisible (! fanCard && x.type == Stutter);
+        setup (c.k[9], kReverb, c.accent);
+        c.k[10].setVisible (! fanCard && x.type == Delay);
+        setup (c.k[10], kDark, c.accent);
+        c.notes.setVisible (! fanCard && (x.type == Stutter || x.type == Delay));
+        c.notes.label = x.type == Delay ? TR ("SÜRE") : juce::String ("HIZ");
+        c.notes.col = c.accent;
+        c.fanNotes.setVisible (showFan);
+        c.fanNotes.col = fanCol;
     }
-    panel.k[3].setVisible (e.fan);
-    setup (panel.k[3], kFanDepth, juce::Colour (fxInfo (Fan).colour));
-    {
-        static const ParamDef panDef { "Pan", -100.f, 100.f, 0.f, 1.f };
-        panel.k[4].setVisible (true);
-        setup (panel.k[4], panDef, panel.accent);
-        for (auto& kn : panel.k) kn.onRightClick = nullptr;
-        const int li = fi.n - 1;   // Seviye her efektin son kontrolü
-        panel.k[li].onRightClick = [this, li] { openAuto (1, panel.k[li]); };
-        panel.k[4].onRightClick = [this] { openAuto (0, panel.k[4]); };
-        panel.k[6].onRightClick = [this] { openAuto (2, panel.k[6]); };
-    }
-    panel.k[5].setVisible (e.type == ReverseReverb);
-    setup (panel.k[5], kRevMode, panel.accent);
-    panel.k[6].setVisible (true);
-    setup (panel.k[6], kDryWet, panel.accent);
-    panel.k[7].setVisible (e.type == Delay);
-    setup (panel.k[7], kPingPong, panel.accent);
-    panel.k[7].setScrollWheelEnabled (false);
-    panel.k[8].setVisible (e.fan);
-    setup (panel.k[8], kFanSmooth, juce::Colour (fxInfo (Fan).colour));
-    panel.k[8].setSkewFactorFromMidPoint (40.0);
-    panel.notes.setVisible (e.type == Stutter || e.type == Delay);
-    panel.notes.label = e.type == Delay ? TR ("SÜRE") : juce::String ("HIZ");
-    panel.notes.col = panel.accent;
-    panel.notes.sel = e.div;
-    panel.fanNotes.setVisible (e.fan);
-    panel.fanNotes.col = juce::Colour (fxInfo (Fan).colour);
-    panel.fanNotes.sel = e.fanDiv;
     syncValues();
     panel.relayout();
     panel.slideIn();
 }
 
-// Dışarıdan değişen değerler (ör. timeline'da Tape Stop uzunluğunu sürüklemek) kartta da görünsün
+// Dışarıdan değişen değerler (ör. timeline'da Tape Stop uzunluğunu sürüklemek) kartlarda da görünsün
 void MadenciEditor::syncValues()
 {
     std::shared_ptr<TrackState> t; Effect e;
     if (! timeline.getSelected (t, e)) return;
-    for (int i = 0; i < fxInfo (e.type).n; ++i)
-        if (! panel.k[i].isMouseButtonDown()) panel.k[i].setValue (getParam (e, i), juce::dontSendNotification);
-    if (! panel.k[3].isMouseButtonDown()) panel.k[3].setValue (e.fanDepth, juce::dontSendNotification);
-    if (! panel.k[4].isMouseButtonDown()) panel.k[4].setValue (e.panPos * 100.f, juce::dontSendNotification);
-    if (! panel.k[5].isMouseButtonDown()) panel.k[5].setValue (e.mode, juce::dontSendNotification);
-    if (! panel.k[6].isMouseButtonDown()) panel.k[6].setValue (e.wet * 100.f, juce::dontSendNotification);
-    if (! panel.k[7].isMouseButtonDown()) panel.k[7].setValue (e.pingPong ? 1.0 : 0.0, juce::dontSendNotification);
-    if (! panel.k[8].isMouseButtonDown()) panel.k[8].setValue (e.fanSmooth, juce::dontSendNotification);
-    if (panel.notes.sel != e.div) { panel.notes.sel = e.div; panel.notes.repaint(); }
-    if (panel.fanNotes.sel != e.fanDiv) { panel.fanNotes.sel = e.fanDiv; panel.fanNotes.repaint(); }
+    for (size_t ci = 0; ci < cardMap.size() && ci < panel.cards.size(); ++ci)
+    {
+        auto& c = *panel.cards[ci];
+        const int kind = cardMap[ci];
+        if (kind >= (int) e.subs.size()) continue;
+        const Effect& x = kind >= 0 ? e.subs[(size_t) kind] : e;
+        auto set = [&c] (int i, double v) { if (! c.k[(size_t) i].isMouseButtonDown()) c.k[(size_t) i].setValue (v, juce::dontSendNotification); };
+        for (int i = 0; i < fxInfo (x.type).n; ++i) set (i, getParam (x, i));
+        set (3, x.fanDepth);
+        set (4, x.panPos * 100.f);
+        set (5, x.mode);
+        set (6, x.wet * 100.f);
+        set (7, x.pingPong ? 1.0 : 0.0);
+        set (8, x.fanSmooth);
+        set (9, x.reverb * 100.f);
+        set (10, x.dark ? 1.0 : 0.0);
+        if (c.notes.sel != x.div) { c.notes.sel = x.div; c.notes.repaint(); }
+        if (c.fanNotes.sel != x.fanDiv) { c.fanNotes.sel = x.fanDiv; c.fanNotes.repaint(); }
+    }
 }
 
 void MadenciEditor::timerCallback()

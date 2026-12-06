@@ -506,8 +506,9 @@ public:
         }
         if (e.y < rulerH && e.x >= headerW && ! e.mods.isPopupMenu())
         {
-            scrubbing = true; lastScrubMs = juce::Time::getMillisecondCounter();
-            seekTo (xToTime (e.x));
+            // cetvel: tık = atla; basılı sürükle = sağa/sola kaydır, yukarı/aşağı zoom (Studio One gibi)
+            scrubbing = true; rulerMoved = false;
+            panX0 = e.x; panY0 = e.y; panPps0 = pps; rulerAnchor = xToTime (e.x);
             return;
         }
         if (e.mods.isPopupMenu())
@@ -602,9 +603,11 @@ public:
     {
         if (scrubbing)
         {
-            const auto now = juce::Time::getMillisecondCounter();
-            if (now - lastScrubMs >= 40) { lastScrubMs = now; seekTo (xToTime (e.x)); }
-            else { pendingT = juce::jmax (0.0, xToTime (e.x)); pendingValid = true; pendingMs = juce::Time::getMillisecondCounter(); }
+            if (! rulerMoved && std::abs (e.x - panX0) < 4 && std::abs (e.y - panY0) < 4) return;
+            rulerMoved = true;
+            pps = juce::jlimit (2.0, 1500.0, panPps0 * std::exp ((panY0 - e.y) * 0.01));   // yukarı = yakınlaş
+            viewStart = juce::jmax (0.0, rulerAnchor - (e.x - headerW) / pps);             // başlangıç noktası imlecin altında kalır
+            repaint();
             return;
         }
         if (panning)
@@ -692,7 +695,7 @@ public:
 
     void mouseUp (const juce::MouseEvent& e) override
     {
-        if (scrubbing) seekTo (xToTime (e.x));
+        if (scrubbing) { if (! rulerMoved) seekTo (xToTime (e.x)); }
         else if (mqPending && ! marquee && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
         else if (collapseOnUp && dragMode != 0 && ! e.mouseWasDraggedSinceMouseDown()) select (dragTrack, dragId);       // grup içinde sürüklemeden tık: tek seçim
         dragMode = 0; panning = false; scrubbing = false; emptyClick = false; dragTrack = nullptr;
@@ -772,11 +775,11 @@ private:
     std::vector<int> mqBase;
     std::function<void()> afterJob, waitFn;   // tarama bitince (hazırlıklar üretilince) yapılacak iş
     juce::uint32 waitMin = 0, waitDeadline = 0;
-    int dragId = -1, dragMode = 0, panX0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası, 5 fade-in, 6 fade-out
-    bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false;
-    double pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
+    int dragId = -1, dragMode = 0, panX0 = 0, panY0 = 0, tick = 0;   // dragMode: 1 gövde, 2 sol, 3 sağ, 4 track sırası, 5 fade-in, 6 fade-out
+    bool panning = false, scrubbing = false, emptyClick = false, pendingValid = false, jobOn = false, aud = false, clkValid = false, rulerMoved = false;
+    double panPps0 = 0, rulerAnchor = 0, pendingT = 0.0, pendingSnap = 0.0, dragT0 = 0, origStart = 0, origLen = 0, panView0 = 0;
     double clock = 0.0, clkOff = 0.0, clkWall = 0.0, clkPt = 0.0;
-    juce::uint32 lastScrubMs = 0, lastEditMs = 0, audStart = 0, cool = 0, pendingMs = 0, playDeadline = 0, lastSpaceMs = 0;
+    juce::uint32 lastEditMs = 0, audStart = 0, cool = 0, pendingMs = 0, playDeadline = 0, lastSpaceMs = 0;
     bool playArmed = false, spaceDown = false;   // playArmed: Play, host Locate'i uygulayana kadar bekliyor
     double lastHostT = 0.0;
     Job job;
@@ -823,7 +826,7 @@ private:
     {
         std::vector<Range> v;
         for (auto& t : Registry::get().list())
-            for (auto& e : *t->getEffects())
+            for (auto& e : *t->getFlat())   // alt efektler de dahil
             {
                 const double n = srcSeconds (e, effBpm (t->hostBpm));
                 if (n <= 0.0) continue;
@@ -1043,7 +1046,7 @@ private:
         for (auto& t : Registry::get().list())
         {
             const double bpm = effBpm (t->hostBpm);
-            for (auto& e : *t->getEffects())
+            for (auto& e : *t->getFlat())
             {
                 const double n = srcSeconds (e, bpm);
                 if (n > 0.0 && ! e.muted && t->capturedSec (e.start, e.start + n) && ! t->isReady (e.id)) return false;
@@ -1159,6 +1162,25 @@ private:
         return y < rulerH || l < 0 || l >= n ? -1 : l;
     }
 
+    // EKLE: efekt listesi açılır, seçilen efekt (Fan hariç) ana efektin altına katman olarak eklenir. Fan, ana efektin kendi FAN alanlarını açar (arkasından seri uygulanır).
+    void showAddMenu (std::vector<std::pair<std::shared_ptr<TrackState>, int>> group, juce::Point<int> p)
+    {
+        std::vector<Pop::Item> it;
+        for (int i = 0; i < NumFx; ++i) it.push_back ({ TR (fxInfo (i).name), Icon::fx (i), juce::Colour (0xff8e8e93), juce::Colour (0xff58585d), 10 + i });
+        pop.onPick = [this, group] (int r)
+        {
+            FxHistory::Group grp;
+            for (auto& gi : group)
+                modify (gi.first, gi.second, [type = r - 10] (Effect& f)
+                {
+                    if (type == Fan) { if (f.type != Fan) f.fan = true; }
+                    else { auto s = makeEffect (type, f.start); s.length = f.length; f.subs.push_back (std::move (s)); }
+                });
+            if (onSelectionChanged) onSelectionChanged();   // kontrol kartları yenilensin (yeni kart öne gelir)
+        };
+        pop.open (std::move (it), false, p.toFloat());
+    }
+
     void showPop (const Hit& h, juce::Point<int> p, double t)
     {
         std::vector<Pop::Item> it;
@@ -1167,33 +1189,21 @@ private:
         if (id >= 0)
         {
             const auto group = selectedItems();   // sağ tık seçili grubun üstündeyse hepsine, değilse sadece buna uygulanır
-            bool allMuted = true, allFan = true, anyNonFan = false, isDelay = false, dark = false;
+            bool allMuted = true;
             for (auto& gi : group)
                 for (auto& f : *gi.first->getEffects())
-                    if (f.id == gi.second)
-                    {
-                        if (! f.muted) allMuted = false;
-                        if (f.type != Fan) { anyNonFan = true; if (! f.fan) allFan = false; }
-                        isDelay = f.type == Delay; dark = f.dark;
-                    }
-            const bool single = group.size() == 1;
-            if (anyNonFan) it.push_back ({ TR (allFan ? "FAN KAPA" : "FAN"), {}, fxC1 (Fan), fxC2 (Fan), 3 });
-            if (single && isDelay) it.push_back ({ TR (dark ? "KARANLIK KAPA" : "KARANLIK SES"), {}, juce::Colour (0xff6e6ea8), juce::Colour (0xff2b2b4f), 4 });
-            it.push_back ({ TR (allMuted ? "SESİ AÇ" : "SUSTUR"), {}, g1, g2, 1 });
-            it.push_back ({ TR ("SİL"), {}, juce::Colour (0xffff6961), juce::Colour (0xffd70015), 2 });
-            pop.onPick = [this, group, allMuted, allFan, track, id] (int r)
+                    if (f.id == gi.second && ! f.muted) allMuted = false;
+            it.push_back ({ TR ("EKLE"), Icon::plus(), juce::Colour (0xff64d2ff), juce::Colour (0xff0a84ff), 5 });
+            it.push_back ({ TR (allMuted ? "SESİ AÇ" : "SUSTUR"), Icon::speaker(), g1, g2, 1 });
+            it.push_back ({ TR ("SİL"), Icon::trash(), juce::Colour (0xffff6961), juce::Colour (0xffd70015), 2 });
+            pop.onPick = [this, group, allMuted, p] (int r)
             {
+                if (r == 5) { showAddMenu (group, p); return; }
                 FxHistory::Group grp;
                 if (r == 1) { for (auto& gi : group) modify (gi.first, gi.second, [allMuted] (Effect& f) { f.muted = ! allMuted; }); }
-                else if (r == 3)
-                {
-                    for (auto& gi : group) modify (gi.first, gi.second, [allFan] (Effect& f) { if (f.type != Fan) f.fan = ! allFan; });
-                    if (onSelectionChanged) onSelectionChanged();   // kontrol paneli yenilensin (seçim bozulmaz)
-                }
-                else if (r == 4) toggleDark (track, id);
                 else deleteSelected();
             };
-            pop.open (std::move (it), true, p.toFloat());
+            pop.open (std::move (it), false, p.toFloat());
             return;
         }
         for (int i = 0; i < NumFx; ++i) it.push_back ({ TR (fxInfo (i).name), Icon::fx (i), g1, g2, 10 + i });
@@ -1445,6 +1455,8 @@ private:
                 if (e.dark) label << "  KARANLIK";
                 if (e.type == Delay && e.pingPong) label << "  PING PONG";
                 if (e.type == ReverseReverb) label << "  " << kRevModeNames[juce::jlimit (0, 3, e.mode)];
+                if (e.type == Stutter && e.reverb > 0.f) label << "  REVERB";
+                for (const auto& sub : e.subs) label << "  +" << TR (fxInfo (sub.type).name).toUpperCase();
                 if (e.wet < 0.995f || hasWet (e)) label << "  WET";
                 if (hasPan (e) || e.panPos != 0.f) label << "  PAN";
                 if (hasLvl (e)) label << "  VOL";

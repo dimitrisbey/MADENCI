@@ -202,7 +202,8 @@ private:
         float a = 0.f;              // reverse reverb: oda, stutter: tekrar sayısı
         int div = 0;
         double bpm = 0.0;
-        bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm; }
+        float rv = 0.f;             // stutter: reverb miktarı
+        bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm && rv == o.rv; }
     };
     struct Prep { int id = -1; Key key; juce::int64 t0 = 0; juce::uint64 srcHash = 0; std::vector<float> d[2]; };
     using PrepSet = std::vector<std::shared_ptr<const Prep>>;
@@ -246,6 +247,7 @@ private:
     double sr = 44100.0, bpmHost = 0.0;
     juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0;
     bool hasExpected = false, hostNamed = false;
+    std::atomic<bool> isMaster { false };   // master bus'a atıldı: yok sayılır
     int clickLeft = 0, clickLen = 1;
 
     juce::CriticalSection workLock;                         // sr / önbellek: worker ile prepareToPlay / setState arasında
@@ -254,6 +256,7 @@ private:
     Worker worker { *this };
 
     Key keyOf (const Effect&, double bpm) const;
+    int stutterTail (const Key&) const;
     void resetDsp();
     void work (juce::Thread&);
     void refreshPreps (Lane&);

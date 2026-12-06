@@ -66,7 +66,30 @@ struct Effect
     bool pingPong = false;              // Delay: yankılar sırayla sol / sağdan gelir
     int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate
     float fanSmooth = 2.f;              // FAN geçiş süresi (ms): açık <-> kapalı yumuşatma
+    float reverb = 0.f;                 // Stutter: tekrarlara reverb (0 = yok, 1 = tam)
+    std::vector<Effect> subs;           // EKLE ile bu efektin üstüne eklenenler (Fan hariç: o 'fan' alanlarında). Konum / uzunluk ana efektten gelir, bkz. flattenFx
 };
+
+// Motorun gördüğü düz liste: her alt efekt, ana efektin konum / uzunluğuyla ayrı bir efekt olur (ana efekt susturulduysa alt efektler de)
+inline std::vector<Effect> flattenFx (const std::vector<Effect>& v)
+{
+    std::vector<Effect> out;
+    out.reserve (v.size());
+    for (const auto& e : v)
+    {
+        out.push_back (e);
+        out.back().subs.clear();
+        for (auto s : e.subs)
+        {
+            s.start = e.start; s.length = e.length; s.muted = s.muted || e.muted;
+            s.fadeIn = juce::jlimit (0.0, s.length, s.fadeIn);
+            s.fadeOut = juce::jlimit (0.0, s.length - s.fadeIn, s.fadeOut);
+            s.subs.clear();
+            out.push_back (std::move (s));
+        }
+    }
+    return out;
+}
 
 inline bool hasPan (const Effect& e) { for (float v : e.pan) if (v != 0.f) return true; return false; }
 inline bool hasWet (const Effect& e) { for (float v : e.wc) if (v != 0.f) return true; return false; }
@@ -80,6 +103,8 @@ inline const ParamDef kFanSmooth { "Yumuşat", 0.f, 300.f, 2.f, 1.f, " ms" };
 inline const ParamDef kDryWet { "Dry/Wet", 0.f, 100.f, 100.f, 1.f, "%" };
 inline const ParamDef kRevMode { "Mod", 0.f, 3.f, 0.f, 1.f };
 inline const ParamDef kPingPong { "Ping Pong", 0.f, 1.f, 0.f, 1.f };
+inline const ParamDef kReverb { "Reverb", 0.f, 100.f, 0.f, 1.f, "%" };
+inline const ParamDef kDark { "Karanlık", 0.f, 1.f, 0.f, 1.f };
 inline const char* const kRevModeNames[4] = { "CHAMBER", "HALL", "ROOM", "PLATE" };
 
 // FAN kazancı: cycles = döngü sayısı (1 döngü = bir nota süresi). Yarım döngü açık, yarısı kapalı; geçişler 'edge' (döngü oranı, en çok 0.5) kadar sürer:
@@ -331,25 +356,31 @@ struct TrackState : std::enable_shared_from_this<TrackState>
         const auto old = setEffectsPtr (p);
         if (gFxRecord != nullptr) gFxRecord (*this, old, p);
     }
+    std::shared_ptr<const std::vector<Effect>> getFlat()   // motor (audio / worker) için: alt efektler ayrı efekt olarak açılmış liste
+    {
+        const juce::SpinLock::ScopedLockType l (lock);
+        return flat;
+    }
     void setEffectsSilent (std::vector<Effect> v) { setEffectsPtr (std::make_shared<std::vector<Effect>> (std::move (v))); }   // proje yükleme: geçmişe yazılmaz
     std::shared_ptr<const std::vector<Effect>> setEffectsPtr (std::shared_ptr<const std::vector<Effect>> p)   // undo / redo: geçmişe yazılmaz. Önceki listeyi döndürür
     {
-        std::shared_ptr<const std::vector<Effect>> old;
-        { const juce::SpinLock::ScopedLockType l (lock); old = std::move (effects); effects = std::move (p); }
+        std::shared_ptr<const std::vector<Effect>> old, f = p;
+        if (std::any_of (p->begin(), p->end(), [] (const Effect& e) { return ! e.subs.empty(); })) f = std::make_shared<std::vector<Effect>> (flattenFx (*p));
+        { const juce::SpinLock::ScopedLockType l (lock); old = std::move (effects); effects = std::move (p); flat = std::move (f); }
         if (auto* w = wake.load()) w->notify();
         return old;
     }
-    bool tryGetEffects (std::shared_ptr<const std::vector<Effect>>& out)   // audio thread
+    bool tryGetFlat (std::shared_ptr<const std::vector<Effect>>& out)   // audio thread
     {
         const juce::SpinLock::ScopedTryLockType l (lock);
         if (! l.isLocked()) return false;
-        out = effects;
+        out = flat;
         return true;
     }
 
 private:
     juce::SpinLock lock;
-    std::shared_ptr<const std::vector<Effect>> effects = std::make_shared<std::vector<Effect>>();
+    std::shared_ptr<const std::vector<Effect>> effects = std::make_shared<std::vector<Effect>>(), flat = effects;
 };
 
 // Tek efekti değiştirir; konum / uzunluk sınırlarını korur (arayüzün her yerinden ortak)

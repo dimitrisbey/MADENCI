@@ -102,7 +102,7 @@ MadenciProcessor::MadenciProcessor()
             L.state->hidden = true;   // bus girişi bağlanınca görünür
             Registry::get().add (L.state, "Kanal " + juce::String (i));
         }
-        L.fx = L.state->getEffects();
+        L.fx = L.state->getFlat();
     }
     for (auto& L : lanes) L->state->wake = &worker;
     worker.startThread();
@@ -169,7 +169,7 @@ MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) cons
     k.s = (juce::int64) std::llround (e.start * sr);
     k.n = (juce::int64) std::llround (srcSeconds (e, bpm) * sr);
     if (e.type == ReverseReverb) { k.a = e.p[0]; k.div = e.mode; }   // div: reverb modu
-    else { k.a = (float) stutterReps (e, bpm); k.div = e.div; k.bpm = bpm; }
+    else { k.a = (float) stutterReps (e, bpm); k.div = e.div; k.bpm = bpm; k.rv = e.reverb; }
     return k;
 }
 
@@ -199,7 +199,7 @@ void MadenciProcessor::work (juce::Thread& t)
 void MadenciProcessor::refreshPreps (Lane& L)
 {
     auto& st = *L.state;
-    const auto effects = st.getEffects();
+    const auto effects = st.getFlat();
     std::shared_ptr<const PrepSet> cur;
     { const juce::SpinLock::ScopedLockType l (L.swLock); cur = L.swPub; }
 
@@ -292,6 +292,9 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lan
 
 // Stutter: bölgenin ilk 'dilim' kadarı (nota süresi, projenin BPM'inden) vokal girmeden ÖNCE art arda tekrarlanır;
 // son tekrar tam bölge başlangıcında biter ve gerçek vokal girer. Tekrarlar nota ızgarasına oturur (bölge dilimden kısaysa kalan sessizlik = ritmik boşluk).
+// Reverb'li stutter'ın vokalin üstüne taşan kuyruğu (örnek)
+int MadenciProcessor::stutterTail (const Key& k) const { return k.rv > 0.f ? (int) (1.5 * sr) : 0; }
+
 std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
     const auto n = k.n;
@@ -310,6 +313,23 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (L
     for (int r = 0; r < reps; ++r)
         for (juce::int64 j = 0; j < n; ++j)
             m[(size_t) (r * slice + j)] = src[(size_t) j] * juce::jmin (1.f, (float) (j + 1) / fin) * juce::jmin (1.f, (float) (n - j) / fout);
+    if (k.rv > 0.f)   // REVERB: tekrarlar reverbden geçer, kuyruk vokalin üstüne taşar (kuyruk için tampon uzar)
+    {
+        const int total = (int) (slice * reps) + stutterTail (k);
+        m.resize ((size_t) total, 0.f);
+        auto r = m;
+        juce::Reverb reverb;
+        reverb.setSampleRate (sr);
+        juce::Reverb::Parameters rp;
+        rp.roomSize = 0.6f; rp.damping = 0.4f; rp.wetLevel = 0.6f * k.rv; rp.dryLevel = 0.5f; rp.width = 1.0f; rp.freezeMode = 0.0f;   // dryLevel 0.5 = birim kazanç (JUCE x2)
+        reverb.setParameters (rp);
+        reverb.processStereo (m.data(), r.data(), total);
+        const int fo = (int) juce::jmin<juce::int64> (total, (juce::int64) (0.02 * sr));   // kuyruk sonunda tıkırtı olmasın
+        for (int i = 0; i < fo; ++i) { const float g = (float) i / (float) fo; m[(size_t) (total - 1 - i)] *= g; r[(size_t) (total - 1 - i)] *= g; }
+        p->d[0] = std::move (m);
+        p->d[1] = std::move (r);
+        return p;
+    }
     p->d[0] = m;
     p->d[1] = std::move (m);
     return p;
@@ -319,7 +339,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples(), mainCh = getChannelCountOfBus (false, 0);
-    if (mainCh < 1 || buffer.getNumChannels() < 1) return;   // ek giriş kanalları (bus lane'leri) buffer'da ana kanallardan sonra gelir: dokunma
+    if (isMaster.load() || mainCh < 1 || buffer.getNumChannels() < 1) return;   // master bus: yok say, ses aynen geçer. Ek giriş kanalları (bus lane'leri) buffer'da ana kanallardan sonra gelir: dokunma
 
     const auto nowMs = juce::Time::getMillisecondCounter();
     for (int i = 0; i <= kAux; ++i)
@@ -334,7 +354,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         }
         if (! L.active) continue;
         L.state->blockMs = nowMs;
-        L.state->tryGetEffects (L.fx);
+        L.state->tryGetFlat (L.fx);
         { const juce::SpinLock::ScopedTryLockType l (L.swLock); if (l.isLocked()) L.swCur = L.swPub; }
     }
 
@@ -423,7 +443,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             const auto last = k.s + k.n - 1;
             if (k.n > 0 && last >= pos && last < pos + n) endsHere = true;   // kaynak şimdi çalındı -> blok sonunda yenile
             const auto span = k.type == ReverseReverb ? k.n : (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;   // prep penceresi: [lo, hi)
-            const auto lo = k.s - span, hi = k.type == ReverseReverb ? k.s + k.n : k.s;
+            const auto lo = k.s - span, hi = k.type == ReverseReverb ? k.s + k.n : k.s + stutterTail (k);
             if (lo >= pos + n || hi <= pos) continue;   // bu blokta çalmaz: aramaya / Mod::make'e gerek yok
             for (const auto& p : *L.swCur)
                 if (p->id == e.id)
@@ -581,97 +601,117 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
 void MadenciProcessor::updateTrackProperties (const TrackProperties& p)
 {
-    if (p.name.has_value() && p.name->isNotEmpty()) { state->name = *p.name; hostNamed = true; }   // host'taki track adı
+    if (p.name.has_value() && p.name->isNotEmpty())
+    {
+        state->name = *p.name; hostNamed = true;   // host'taki track adı
+        // Master bus'a atılan instance yok sayılır: listede görünmez, ses olduğu gibi geçer. shortcut: host master'ı adıyla bildirir (VST3 başka yol vermiyor), özel adlandırılmış master kaçar
+        static const char* const names[] = { "master", "main", "master bus", "masterbus", "main bus", "main out", "main output", "stereo out", "stereo output", "mix bus", "mixbus", "ana çıkış", "ana cikis" };
+        const auto nm = p.name->trim().toLowerCase();
+        const bool master = std::any_of (std::begin (names), std::end (names), [&] (const char* n) { return nm == juce::String::fromUTF8 (n); });
+        isMaster = master;
+        state->hidden = master;
+    }
 }
 
 juce::AudioProcessorEditor* MadenciProcessor::createEditor() { return new MadenciEditor (*this); }
 
+static void writeEffect (juce::XmlElement* x, const Effect& e)
+{
+    x->setAttribute ("type", e.type);
+    x->setAttribute ("start", e.start);
+    x->setAttribute ("length", e.length);
+    x->setAttribute ("p0", (double) e.p[0]);
+    x->setAttribute ("p1", (double) e.p[1]);
+    x->setAttribute ("p2", (double) e.p[2]);
+    x->setAttribute ("div", e.div);
+    x->setAttribute ("mute", e.muted);
+    x->setAttribute ("fan", e.fan);
+    x->setAttribute ("fdiv", e.fanDiv);
+    x->setAttribute ("fdepth", (double) e.fanDepth);
+    x->setAttribute ("fin", e.fadeIn);
+    x->setAttribute ("fout", e.fadeOut);
+    x->setAttribute ("ppos", (double) e.panPos);
+    x->setAttribute ("dark", e.dark);
+    x->setAttribute ("wet", (double) e.wet);
+    x->setAttribute ("pp", e.pingPong);
+    x->setAttribute ("mode", e.mode);
+    x->setAttribute ("fsm", (double) e.fanSmooth);
+    x->setAttribute ("rv", (double) e.reverb);
+    if (hasWet (e))
+    {
+        juce::StringArray wv;
+        for (float v : e.wc) wv.add (juce::String (v, 3));
+        x->setAttribute ("wcv", wv.joinIntoString (" "));
+    }
+    if (hasLvl (e))
+    {
+        juce::StringArray lv;
+        for (float v : e.lvl) lv.add (juce::String (v, 3));
+        x->setAttribute ("lvl", lv.joinIntoString (" "));
+    }
+    if (hasPan (e))
+    {
+        juce::StringArray pv;
+        for (float v : e.pan) pv.add (juce::String (v, 3));
+        x->setAttribute ("pan", pv.joinIntoString (" "));
+    }
+    for (const auto& sub : e.subs)
+        writeEffect (x->createNewChildElement ("SUB"), sub);
+}
+
 static void writeFx (juce::XmlElement& xml, TrackState& t)
 {
     for (const auto& e : *t.getEffects())
+        writeEffect (xml.createNewChildElement ("FX"), e);
+}
+
+static Effect readEffect (const juce::XmlElement& x, int ver)
+{
+    const int type = juce::jlimit (0, (int) NumFx - 1, x.getIntAttribute ("type"));
+    const auto& fi = fxInfo (type);
+    Effect e = makeEffect (type, x.getDoubleAttribute ("start"));
+    e.length = juce::jlimit (0.05, fi.maxLen, x.getDoubleAttribute ("length", e.length));
+    e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x.getDoubleAttribute ("p0", e.p[0]));
+    e.p[1] = juce::jlimit (fi.p[1].mn, fi.p[1].mx, (float) x.getDoubleAttribute ("p1", e.p[1]));
+    e.p[2] = juce::jlimit (fi.p[2].mn, fi.p[2].mx, (float) x.getDoubleAttribute ("p2", e.p[2]));
+    e.div = juce::jlimit (0, kNumBasicNotes - 1, x.getIntAttribute ("div", e.div));
+    e.muted = x.getBoolAttribute ("mute", false);
+    e.fan = type == Fan || x.getBoolAttribute ("fan", false);
+    e.fanDiv = juce::jlimit (0, kNumNotes - 1, x.getIntAttribute ("fdiv", e.fanDiv));
+    e.fanDepth = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("fdepth", e.fanDepth));
+    e.fadeIn = juce::jlimit (0.0, e.length, x.getDoubleAttribute ("fin", 0.0));
+    e.fadeOut = juce::jlimit (0.0, e.length - e.fadeIn, x.getDoubleAttribute ("fout", 0.0));
+    const auto pv = juce::StringArray::fromTokens (x.getStringAttribute ("pan"), false);
+    for (int i = 0; i < kPanN && i < pv.size(); ++i) e.pan[i] = juce::jlimit (-1.f, 1.f, pv[i].getFloatValue());
+    e.panPos = juce::jlimit (-1.f, 1.f, (float) x.getDoubleAttribute ("ppos", 0.0));
+    e.dark = x.getBoolAttribute ("dark", false);
+    e.wet = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("wet", 1.0));
+    e.pingPong = x.getBoolAttribute ("pp", false);
+    e.mode = juce::jlimit (0, 3, x.getIntAttribute ("mode", 0));
+    e.fanSmooth = juce::jlimit (0.f, 300.f, (float) x.getDoubleAttribute ("fsm", 2.0));
+    e.reverb = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("rv", 0.0));
+    const auto wv = juce::StringArray::fromTokens (x.getStringAttribute ("wcv"), false);
+    for (int i = 0; i < kPanN && i < wv.size(); ++i) e.wc[i] = juce::jlimit (-1.f, 1.f, wv[i].getFloatValue());
+    const auto lv = juce::StringArray::fromTokens (x.getStringAttribute ("lvl"), false);
+    for (int i = 0; i < kPanN && i < lv.size(); ++i) e.lvl[i] = juce::jlimit (-1.f, 1.f, lv[i].getFloatValue());
+    if (type == Fan && ver < 4) e.p[0] = fi.p[0].def;        // eski Fan'ın Seviye'si yoktu
+    if (type == TapeStop && ver < 4) e.p[1] = fi.p[1].def;   // eski "Bitiş" artık geri açılma süresi
+    if (type == Stutter && ver < 2)   // eski stutter: p0 BPM'di, div 1/4-1/8-1/16 idi
     {
-        auto* x = xml.createNewChildElement ("FX");
-        x->setAttribute ("type", e.type);
-        x->setAttribute ("start", e.start);
-        x->setAttribute ("length", e.length);
-        x->setAttribute ("p0", (double) e.p[0]);
-        x->setAttribute ("p1", (double) e.p[1]);
-        x->setAttribute ("p2", (double) e.p[2]);
-        x->setAttribute ("div", e.div);
-        x->setAttribute ("mute", e.muted);
-        x->setAttribute ("fan", e.fan);
-        x->setAttribute ("fdiv", e.fanDiv);
-        x->setAttribute ("fdepth", (double) e.fanDepth);
-        x->setAttribute ("fin", e.fadeIn);
-        x->setAttribute ("fout", e.fadeOut);
-        x->setAttribute ("ppos", (double) e.panPos);
-        x->setAttribute ("dark", e.dark);
-        x->setAttribute ("wet", (double) e.wet);
-        x->setAttribute ("pp", e.pingPong);
-        x->setAttribute ("mode", e.mode);
-        x->setAttribute ("fsm", (double) e.fanSmooth);
-        if (hasWet (e))
-        {
-            juce::StringArray wv;
-            for (float v : e.wc) wv.add (juce::String (v, 3));
-            x->setAttribute ("wcv", wv.joinIntoString (" "));
-        }
-        if (hasLvl (e))
-        {
-            juce::StringArray lv;
-            for (float v : e.lvl) lv.add (juce::String (v, 3));
-            x->setAttribute ("lvl", lv.joinIntoString (" "));
-        }
-        if (hasPan (e))
-        {
-            juce::StringArray pv;
-            for (float v : e.pan) pv.add (juce::String (v, 3));
-            x->setAttribute ("pan", pv.joinIntoString (" "));
-        }
+        static const int oldDiv[3] = { 1, 3, 5 };
+        e.p[0] = fi.p[0].def;
+        e.div = oldDiv[juce::jlimit (0, 2, x.getIntAttribute ("div", 1))];
     }
+    for (auto* sx : x.getChildWithTagNameIterator ("SUB"))
+        if (sx->getIntAttribute ("type") != Fan) e.subs.push_back (readEffect (*sx, ver));
+    return e;
 }
 
 static std::vector<Effect> readFx (const juce::XmlElement& xml, int ver)
 {
     std::vector<Effect> v;
     for (auto* x : xml.getChildWithTagNameIterator ("FX"))
-    {
-        const int type = juce::jlimit (0, (int) NumFx - 1, x->getIntAttribute ("type"));
-        const auto& fi = fxInfo (type);
-        Effect e = makeEffect (type, x->getDoubleAttribute ("start"));
-        e.length = juce::jlimit (0.05, fi.maxLen, x->getDoubleAttribute ("length", e.length));
-        e.p[0] = juce::jlimit (fi.p[0].mn, fi.p[0].mx, (float) x->getDoubleAttribute ("p0", e.p[0]));
-        e.p[1] = juce::jlimit (fi.p[1].mn, fi.p[1].mx, (float) x->getDoubleAttribute ("p1", e.p[1]));
-        e.p[2] = juce::jlimit (fi.p[2].mn, fi.p[2].mx, (float) x->getDoubleAttribute ("p2", e.p[2]));
-        e.div = juce::jlimit (0, kNumBasicNotes - 1, x->getIntAttribute ("div", e.div));
-        e.muted = x->getBoolAttribute ("mute", false);
-        e.fan = type == Fan || x->getBoolAttribute ("fan", false);
-        e.fanDiv = juce::jlimit (0, kNumNotes - 1, x->getIntAttribute ("fdiv", e.fanDiv));
-        e.fanDepth = juce::jlimit (0.f, 1.f, (float) x->getDoubleAttribute ("fdepth", e.fanDepth));
-        e.fadeIn = juce::jlimit (0.0, e.length, x->getDoubleAttribute ("fin", 0.0));
-        e.fadeOut = juce::jlimit (0.0, e.length - e.fadeIn, x->getDoubleAttribute ("fout", 0.0));
-        const auto pv = juce::StringArray::fromTokens (x->getStringAttribute ("pan"), false);
-        for (int i = 0; i < kPanN && i < pv.size(); ++i) e.pan[i] = juce::jlimit (-1.f, 1.f, pv[i].getFloatValue());
-        e.panPos = juce::jlimit (-1.f, 1.f, (float) x->getDoubleAttribute ("ppos", 0.0));
-        e.dark = x->getBoolAttribute ("dark", false);
-        e.wet = juce::jlimit (0.f, 1.f, (float) x->getDoubleAttribute ("wet", 1.0));
-        e.pingPong = x->getBoolAttribute ("pp", false);
-        e.mode = juce::jlimit (0, 3, x->getIntAttribute ("mode", 0));
-        e.fanSmooth = juce::jlimit (0.f, 300.f, (float) x->getDoubleAttribute ("fsm", 2.0));
-        const auto wv = juce::StringArray::fromTokens (x->getStringAttribute ("wcv"), false);
-        for (int i = 0; i < kPanN && i < wv.size(); ++i) e.wc[i] = juce::jlimit (-1.f, 1.f, wv[i].getFloatValue());
-        const auto lv = juce::StringArray::fromTokens (x->getStringAttribute ("lvl"), false);
-        for (int i = 0; i < kPanN && i < lv.size(); ++i) e.lvl[i] = juce::jlimit (-1.f, 1.f, lv[i].getFloatValue());
-        if (type == Fan && ver < 4) e.p[0] = fi.p[0].def;        // eski Fan'ın Seviye'si yoktu
-        if (type == TapeStop && ver < 4) e.p[1] = fi.p[1].def;   // eski "Bitiş" artık geri açılma süresi
-        if (type == Stutter && ver < 2)   // eski stutter: p0 BPM'di, div 1/4-1/8-1/16 idi
-        {
-            static const int oldDiv[3] = { 1, 3, 5 };
-            e.p[0] = fi.p[0].def;
-            e.div = oldDiv[juce::jlimit (0, 2, x->getIntAttribute ("div", 1))];
-        }
-        v.push_back (e);
-    }
+        v.push_back (readEffect (*x, ver));
     return v;
 }
 

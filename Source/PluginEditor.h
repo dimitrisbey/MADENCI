@@ -42,35 +42,76 @@ struct ChipBar : juce::Component
     }
 };
 
-// Efekt kontrolleri kartı: sağdan hızlı, zıplayarak girer; kapanırken yine hızlıca çıkar. Timeline'ın sağ alt köşesinde, küçük yer kaplar.
-class FxPanel : public juce::Component, private juce::Timer
+// Kartın sağ üstündeki çarpı
+struct CloseBtn : juce::Component, juce::SettableTooltipClient
+{
+    std::function<void()> onClick;
+    CloseBtn() { setMouseCursor (juce::MouseCursor::PointingHandCursor); setTooltip (TR ("Kaldır")); }
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced (7.f);
+        g.setColour (isMouseOver() ? Pal::text : Pal::dim);
+        g.drawLine (r.getX(), r.getY(), r.getRight(), r.getBottom(), 2.f);
+        g.drawLine (r.getRight(), r.getY(), r.getX(), r.getBottom(), 2.f);
+    }
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { repaint(); }
+    void mouseUp (const juce::MouseEvent& e) override { if (e.mouseWasClicked() && contains (e.getPosition()) && onClick) onClick(); }
+};
+
+// Kartlar arası geçiş çentiği (dir: -1 sol, +1 sağ)
+struct Notch : juce::Component
+{
+    int dir = 1;
+    juce::Colour col { Pal::faint };
+    std::function<void()> onClick;
+    Notch() { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat();
+        g.setColour (isMouseOver() ? col.withAlpha (0.9f) : Pal::card);
+        g.fillRoundedRectangle (r, 8.f);
+        g.setColour (juce::Colours::white.withAlpha (0.07f));
+        g.drawRoundedRectangle (r.reduced (0.5f), 8.f, 1.f);
+        const auto c = r.getCentre();
+        const float d = (float) dir * 3.5f;
+        juce::Path p;
+        p.startNewSubPath (c.x - d, c.y - 7.f); p.lineTo (c.x + d, c.y); p.lineTo (c.x - d, c.y + 7.f);
+        g.setColour (isMouseOver() ? Pal::bg : Pal::dim);
+        g.strokePath (p, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { repaint(); }
+    void mouseUp (const juce::MouseEvent& e) override { if (e.mouseWasClicked() && contains (e.getPosition()) && onClick) onClick(); }
+};
+
+// Tek efektin kontrol kartı (ana efekt, FAN katmanı ya da EKLE ile eklenen efekt)
+class FxCard : public juce::Component
 {
 public:
+    static constexpr int kPad = 18;
     juce::Colour accent { Pal::faint };
     juce::Label title;
-    Knob k[9];                       // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Reverb modu, 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma
-    ChipBar notes, fanNotes;         // Stutter hızı / FAN hızı
+    Knob k[11];                      // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Reverb modu, 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma, 9 Stutter reverb, 10 Karanlık
+    ChipBar notes, fanNotes;         // Stutter / Delay hızı, FAN hızı
+    CloseBtn close;
 
-    FxPanel()
+    FxCard()
     {
         title.setFont (uiFont (15.f, true));
-        for (auto* c : std::initializer_list<juce::Component*> { &title, &notes, &fanNotes })
+        title.setInterceptsMouseClicks (false, false);
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &notes, &fanNotes, &close })
             addAndMakeVisible (c);
         for (auto& kn : k) addChildComponent (kn);
-        setVisible (false);
     }
 
-    void setArea (juce::Rectangle<int> a)
+    int wantedW() const
     {
-        area = a;
-        if (isVisible() && open && ! isTimerRunning()) curX = restX();
-        place();
+        int n = 0; for (auto& kn : k) if (kn.isVisible()) ++n;
+        const int chips = notes.isVisible() || fanNotes.isVisible() ? 470 : 0;
+        return juce::jmax (chips, 2 * kPad + n * 94 - 10, 250);
     }
-    void slideIn()  { go (true); }
-    void slideOut() { go (false); }
-
-    // içerik değişince (bölümler açılıp kapanınca) boyut / yerleşim yenilenir
-    void relayout() { if (isVisible() && open && ! isTimerRunning()) curX = restX(); place(); resized(); repaint(); }
+    int wantedH() const { return 14 + 24 + 6 + 112 + (notes.isVisible() ? 36 : 0) + (fanNotes.isVisible() ? 36 : 0) + 14; }
 
     void paint (juce::Graphics& g) override
     {
@@ -88,51 +129,155 @@ public:
     {
         auto in = getLocalBounds().reduced (kPad, 14);
         auto row0 = in.removeFromTop (24);
+        if (close.isVisible()) close.setBounds (row0.removeFromRight (24).translated (4, 0));
         row0.removeFromLeft (20);
         title.setBounds (row0);
         in.removeFromTop (6);
         auto kr = in.removeFromTop (112);
-        for (int i : { 0, 1, 2, 5, 7, 4, 6, 3, 8 }) if (k[i].isVisible()) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }   // Seviye'nin yanında Pan
+        for (int i : { 0, 1, 2, 5, 7, 10, 9, 4, 6, 3, 8 }) if (k[i].isVisible()) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }   // Seviye'nin yanında Pan
         if (notes.isVisible())    notes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
         if (fanNotes.isVisible()) fanNotes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
     }
+};
+
+// Efekt kontrolleri: timeline'ın sağ alt köşesinde, sağdan hızlı, zıplayarak girer; kapanırken yine hızlıca çıkar.
+// Ana efektin kartı + EKLE ile eklenenler yan yana dizilir; çentiklerle sağa / sola geçilir, aynı anda en çok 3 kart görünür (sığdığı kadar).
+class FxPanel : public juce::Component, private juce::Timer
+{
+public:
+    std::vector<std::unique_ptr<FxCard>> cards;
+    std::function<void (int)> onClose;   // kartın çarpısı: kart indeksi
+    int last = 0;                        // en sağda görünen kart
+
+    FxPanel()
+    {
+        setInterceptsMouseClicks (false, true);   // panelin boş yeri tıklamayı timeline'a bırakır
+        for (auto* n : { &leftN, &rightN }) addChildComponent (*n);
+        leftN.dir = -1; rightN.dir = 1;
+        leftN.onClick = [this] { go (last - 1); };
+        rightN.onClick = [this] { go (last + 1); };
+        setVisible (false);
+    }
+
+    void resizeCards (int n)
+    {
+        while ((int) cards.size() < n)
+        {
+            const int idx = (int) cards.size();
+            cards.push_back (std::make_unique<FxCard>());
+            cards.back()->close.onClick = [this, idx] { if (onClose) onClose (idx); };
+            addChildComponent (*cards.back());
+            cx.push_back (1e6f); al.push_back (0.f); tx.push_back (0.f);   // 1e6: henüz yerleşmedi, sağdan kayarak gelir
+        }
+        while ((int) cards.size() > n) { cards.pop_back(); cx.pop_back(); al.pop_back(); tx.pop_back(); }
+    }
+
+    void setArea (juce::Rectangle<int> a) { setBounds (a); arrange(); if (! isTimerRunning()) { cx = tx; place(); } }
+    void slideIn()  { go (true); }
+    void slideOut() { go (false); }
+
+    // içerik değişince (kontroller açılıp kapanınca, kart eklenince / çıkınca) boyut / yerleşim yenilenir
+    void relayout() { for (auto& c : cards) c->setSize (c->wantedW(), c->wantedH()); for (auto& c : cards) c->resized(); arrange(); if (isVisible()) startTimerHz (60); repaint(); }
 
 private:
-    static constexpr int kPad = 18, kMargin = 14;
-    juce::Rectangle<int> area;
-    bool open = false;
-    float curX = 0.f, fromX = 0.f;
+    static constexpr int kMargin = 14, kGap = 10, kNotch = 18;
+    Notch leftN, rightN;
+    std::vector<float> cx, al, tx;   // kartın şimdiki x'i / opaklığı / hedef x'i (panel koordinatı)
+    bool open = false, snap = false;
+    float shift = 0.f, fromS = 0.f;  // giriş / çıkış kayması (sağa doğru)
     double t0 = 0.0;
+    int first = 0;
 
     static double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
-    int wantedW() const { int n = 0; for (auto& kn : k) if (kn.isVisible()) ++n; return juce::jmax (520, 2 * kPad + n * 94 - 10); }
-    int wantedH() const { return 14 + 24 + 6 + 112 + (notes.isVisible() ? 36 : 0) + (fanNotes.isVisible() ? 36 : 0) + 14; }
-    float restX() const { return (float) (area.getRight() - wantedW() - kMargin); }
-    float offX() const { return (float) area.getRight() + 12.f; }
-    void place() { const int h = wantedH(); setBounds ((int) std::lround (curX), area.getBottom() - h - kMargin, wantedW(), h); }
+
+    // pencere: en sağdaki karttan sola doğru en çok 3 kart, sığdığı kadar
+    void arrange()
+    {
+        const int n = (int) cards.size();
+        if (n == 0) return;
+        last = juce::jlimit (0, n - 1, last);
+        const int sideN = n > 1 ? kNotch : 0, maxW = juce::jmax (200, getWidth() - 2 * kMargin - 2 * sideN);
+        int count = 0, w = 0;
+        for (int i = last; i >= 0 && count < 3; --i)
+        {
+            const int wi = cards[(size_t) i]->wantedW();
+            if (count > 0 && w + kGap + wi > maxW) break;
+            w += (count > 0 ? kGap : 0) + wi; ++count;
+        }
+        first = last - count + 1;
+        const float R = (float) (getWidth() - kMargin - sideN);
+        float x = R;
+        for (int i = last; i >= first; --i) { x -= (float) cards[(size_t) i]->wantedW(); tx[(size_t) i] = x; x -= (float) kGap; }
+        for (int i = 0; i < first; ++i) tx[(size_t) i] = tx[(size_t) first] - (float) cards[(size_t) i]->wantedW() - 40.f;   // sola kayıp solar
+        for (int i = last + 1; i < n; ++i) tx[(size_t) i] = R + 40.f;                                                          // sağdan gelir
+        for (int i = 0; i < n; ++i) if (cx[(size_t) i] > 1e5f) cx[(size_t) i] = R + 40.f;
+        if (snap) { for (int i = 0; i < n; ++i) { cx[(size_t) i] = tx[(size_t) i]; al[(size_t) i] = i >= first && i <= last ? 1.f : 0.f; } snap = false; }
+    }
+
+    void go (int newLast)
+    {
+        newLast = juce::jlimit (0, juce::jmax (0, (int) cards.size() - 1), newLast);
+        if (newLast == last) return;
+        last = newLast; arrange(); startTimerHz (60);
+    }
 
     void go (bool in)
     {
         if (in == open && isVisible()) return;
         if (! in && ! isVisible()) return;
         open = in;
-        if (! isVisible()) { curX = offX(); setVisible (true); }
-        fromX = curX; t0 = nowMs();
+        if (! isVisible()) { snap = true; arrange(); shift = (float) getWidth(); setVisible (true); }
+        fromS = shift; t0 = nowMs();
         startTimerHz (60);
     }
 
-    // giriş: sönümlü yay (~%12 taşıp geri gelir), çıkış: kısa geri çekilip hızla kaçar
+    void place()
+    {
+        const int n = (int) cards.size();
+        for (int i = 0; i < n; ++i)
+        {
+            auto& c = *cards[(size_t) i];
+            const bool show = al[(size_t) i] > 0.02f;
+            c.setVisible (show);
+            if (! show) continue;
+            c.setAlpha (al[(size_t) i]);
+            c.setBounds ((int) std::lround (cx[(size_t) i] + shift), getHeight() - c.wantedH() - kMargin, c.wantedW(), c.wantedH());
+        }
+        const bool multi = n > 1 && n > 0;
+        auto tab = [&] (Notch& nt, int i, bool on, bool leftSide)
+        {
+            nt.setVisible (multi && on);
+            if (! (multi && on)) return;
+            auto& c = *cards[(size_t) i];
+            nt.col = c.accent;
+            const int h = 56;
+            nt.setBounds (leftSide ? c.getX() - kNotch : c.getRight(), c.getY() + (c.getHeight() - h) / 2, kNotch, h);
+        };
+        tab (leftN, first, last > 0 && n > 0, true);
+        tab (rightN, last, last < n - 1, false);
+    }
+
+    // giriş: sönümlü yay (~%12 taşıp geri gelir), çıkış: kısa geri çekilip hızla kaçar. Kartlar arası geçiş: yumuşak kayma + solma
     void timerCallback() override
     {
         const float t = (float) juce::jlimit (0.0, 1.0, (nowMs() - t0) / (open ? 420.0 : 190.0));
+        bool moving = t < 1.f;
         float e;
         if (t >= 1.f) e = 1.f;
         else if (open) e = 1.f - std::exp (-8.f * t) * std::cos (12.f * t);
         else e = 2.70158f * t * t * t - 1.70158f * t * t;   // easeInBack
-        const float to = open ? restX() : offX();
-        curX = fromX + (to - fromX) * e;
+        const float to = open ? 0.f : (float) getWidth();
+        shift = fromS + (to - fromS) * e;
+
+        for (size_t i = 0; i < cx.size(); ++i)
+        {
+            const float a = i >= (size_t) first && (int) i <= last ? 1.f : 0.f;
+            cx[i] += (tx[i] - cx[i]) * 0.3f; al[i] += (a - al[i]) * 0.3f;
+            if (std::abs (tx[i] - cx[i]) < 0.5f && std::abs (a - al[i]) < 0.02f) { cx[i] = tx[i]; al[i] = a; }
+            else moving = true;
+        }
         place();
-        if (t >= 1.f) { stopTimer(); if (! open) setVisible (false); }
+        if (! moving) { stopTimer(); if (! open) setVisible (false); }
     }
 };
 
@@ -169,13 +314,17 @@ private:
     juce::uint32 toastUntil = 0;
     bool wasPlaying = false;
     unsigned seenRev = 0;
+    std::vector<int> cardMap;   // kart -> efekt: -1 ana efekt, -2 FAN katmanı, >= 0 alt efekt sırası
+    int shownId = -1, shownCount = 0;
 
     void timerCallback() override;
     void refreshPanel();
     void syncValues();
-    void applyParam (int idx, float v);
+    void editCard (int ci, const std::function<void (Effect&)>& fn);   // kartın efektini düzenler (ana efekt, FAN katmanı ya da alt efekt)
+    void bindCard (int ci);
+    void removeCard (int ci);
     void showToast (const juce::String&);
-    void openAuto (int kind, juce::Component& src);   // kind: 0 pan, 1 seviye, 2 dry/wet
+    void openAuto (int kind, juce::Component& src, int sub);   // kind: 0 pan, 1 seviye, 2 dry/wet. sub: -1 ana efekt, >= 0 alt efekt
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciEditor)
 };

@@ -37,6 +37,7 @@ namespace Icon
         return o;
     }
     inline juce::Path play()  { juce::Path p; p.addTriangle (.30f, .16f, .30f, .84f, .86f, .50f); return p; }
+    inline juce::Path plus()  { juce::Path p; p.addRoundedRectangle (.43f, .18f, .14f, .64f, .05f); p.addRoundedRectangle (.18f, .43f, .64f, .14f, .05f); return p; }
     inline juce::Path stop()  { juce::Path p; p.addRoundedRectangle (.22f, .22f, .56f, .56f, .09f); return p; }
     inline juce::Path prev()  { juce::Path p; p.addRoundedRectangle (.16f, .18f, .11f, .64f, .04f); p.addTriangle (.84f, .18f, .84f, .82f, .32f, .50f); return p; }
     inline juce::Path undo()   // sola dönen ok (geri al)
@@ -200,6 +201,7 @@ namespace Icon
         if (n.startsWith ("Pitch")) return pitch();
         if (n.startsWith (TR ("Başlangıç")) || n.startsWith (TR ("Bitiş"))) return clock();
         if (n.startsWith ("Derinlik")) return swell();
+        if (n.startsWith ("Reverb") || n.startsWith (TR ("Karanlık"))) return room();
         if (n.startsWith ("Pan")) return pan();
         return speaker();
     }
