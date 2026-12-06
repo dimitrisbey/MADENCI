@@ -223,19 +223,10 @@ void MadenciEditor::toggleFullscreen()
     fullBtn.setToggleState (go, juce::dontSendNotification);
     fullBtn.repaint();
 
-    // Sıra önemli: host (FL Studio) editor boyutu değişince pencereyi KENDİ sol-üst köşesinden büyütür (sağ-alta taşar).
-    // Bu yüzden önce editor boyutu, sonra pencere monitöre oturtulur; host'un geç gelen yeniden boyutlandırmalarına karşı birkaç kez tekrarlanır.
-    const auto area = d->totalArea;
-    if (go) setSize (area.getWidth(), area.getHeight());
-    else { applyNativeFullscreen(); setSize (savedW, savedH); }
-    applyNativeFullscreen();
-    for (int ms : { 60, 200, 500, 1000 })
-        juce::Timer::callAfterDelay (ms, [safe = juce::Component::SafePointer<MadenciEditor> (this), go, area]
-        {
-            if (safe == nullptr || safe->fullscreen != go) return;
-            if (go) safe->setSize (area.getWidth(), area.getHeight());   // aynı boyutsa etkisiz
-            safe->applyNativeFullscreen();
-        });
+    applyNativeFullscreen();   // önce pencere (çerçeve + konum), sonra içerik boyutu; host bazen boyutu kendi ayarlar, o yüzden bir kez daha
+    if (go) { const auto a = d->totalArea; setSize (a.getWidth(), a.getHeight()); }
+    else setSize (savedW, savedH);
+    juce::Timer::callAfterDelay (150, [safe = juce::Component::SafePointer<MadenciEditor> (this)] { if (safe != nullptr) safe->applyNativeFullscreen(); });
 }
 
 bool MadenciEditor::stepHistory (bool redo)
@@ -472,8 +463,7 @@ void MadenciEditor::syncValues()
         {
             double v = 0.0;
             const bool has = hasCurve (x, ki);
-            const bool live = has && playing && autoShown (x, ki, e.start, e.length, bpm, now, v, kind >= 0 ? &e : nullptr, kind);   // v önce hesaplanmalı: argüman sırası derleyiciye bağlı (MSVC sağdan sola) olduğundan setAuto içinde değil burada
-            c.k[(size_t) ki].setAuto (has, live, v);
+            c.k[(size_t) ki].setAuto (has, has && playing && autoShown (x, ki, e.start, e.length, bpm, now, v, kind >= 0 ? &e : nullptr, kind), v);
         }
     }
 }

@@ -261,6 +261,7 @@ private:
         juce::int64 curBucket = -1;
         float curPeak = 0.f;
         bool curPartial = false;   // dilim ortasında başlayan (başı duyulmadı) dilim: sessizlik sayılmaz
+        bool heard = false;        // bu oynatmada ses duyuldu mu (baştaki sessizlik = host seek / PDC dolumu, waveform silinmez)
         int silRun = 0;            // üst üste biten sessiz dilim sayısı (waveform silmek için kHyst'e ulaşmalı)
         int firstCh = 0, nCh = 0;
         std::atomic<bool> active { false };

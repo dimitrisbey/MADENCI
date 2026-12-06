@@ -440,7 +440,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     {
         resetDsp(); runStart = pos;
         worker.notify();   // oynatma başladı / seek: idle uykusundan çık, chunk'ları önceden ayır
-        for (auto& L : lanes) { L->curBucket = -1; L->runStartA = pos; L->head = pos - 1; }
+        for (auto& L : lanes) { L->curBucket = -1; L->heard = false; L->runStartA = pos; L->head = pos - 1; }
     }
     expectedPos = pos + n;
     hasExpected = true;
@@ -591,8 +591,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                         // ancak kEraseRun dilim (50 ms) üst üste sessiz kalırsa o sessiz aralık silinir
                         if (L.curBucket >= 0 && ! L.curPartial)
                         {
-                            if (L.curPeak > kSilence) L.silRun = 0;
-                            else if (++L.silRun >= kEraseRun)
+                            if (L.curPeak > kSilence) { L.silRun = 0; L.heard = true; }
+                            else if (L.heard && ++L.silRun >= kEraseRun)
                                 for (juce::int64 j = juce::jmax<juce::int64> (0, L.curBucket - (L.silRun == kEraseRun ? kEraseRun - 1 : 0)); j <= L.curBucket; ++j)
                                     st.peaks[(size_t) j].store (-1.f, std::memory_order_relaxed);
                         }
