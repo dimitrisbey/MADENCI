@@ -251,7 +251,7 @@ private:
         std::vector<std::shared_ptr<const PrepSet>> retired;   // eski set'in son referansı audio thread'de düşmesin
         std::atomic<int> refreshTick { 0 };
         std::atomic<juce::int64> head { -1 }, runStartA { 0 };   // ring: son yazılan ham örnek / bu oynatmanın ilk örneği (worker ring'i buna göre okur)
-        int lastTick = 0;
+        int lastTick = 0, lastScan = 0;
         juce::int64 curBucket = -1;
         float curPeak = 0.f;
         int firstCh = 0, nCh = 0;

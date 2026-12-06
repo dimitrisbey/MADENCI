@@ -837,7 +837,7 @@ private:
     double lastHostT = 0.0;
     Job job;
     Range selRange;                                  // cetvelden seçilen alan (loop açıkken döngü aralığı)
-    bool hasRange = false, rangeDrag = false, fadeCurving = false;
+    bool hasRange = false, rangeDrag = false, fadeCurving = false, openScanDone = false;
     double rangeA0 = 0.0;
     int dragY0 = 0;
     float origFadeC = 0.f;
@@ -969,7 +969,8 @@ private:
         jobOn = false;
         gSilentUntil = 0;
         rawSeek (job.back);
-        if (auto* w = ownTrack->wake.load()) w->notify();   // hazırlıklar hemen üretilsin
+        for (auto& t : Registry::get().list()) { ++t->rescanTick; if (auto* w = t->wake.load()) w->notify(); }   // taze kaynaktan hazırlıklar hemen üretilsin
+        if (auto* w = ownTrack->wake.load()) w->notify();
         if (afterJob)   // oynat / dinle isteği bekliyordu: hazırlıklar üretilince başlar (en çok 1.5 sn bekler)
         {
             waitFn = std::move (afterJob); afterJob = nullptr;
@@ -981,7 +982,28 @@ private:
     {
         if (! Settings::get().autoPrime || ownTrack->isPlaying() || isMouseButtonDownAnywhere()
             || now - lastEditMs < 250 || waitFn || ! HostSeek::get().isOpen()) return;
+        if (! openScanDone)   // editör açılınca bir kez: waveform'u bilinen ama sesi önbellekte olmayan yerleri tara (sonra veri akılda kalır, diske yazılır)
+        {
+            openScanDone = true;
+            auto q = unheardRanges();
+            if (! q.empty()) { runJob (mergeRanges (std::move (q))); if (jobOn) return; }
+        }
         runJob (missingRanges (nullptr));
+    }
+
+    // Waveform'u bilinen (daha önce duyulmuş) ama kaynak sesi önbellekte tam olmayan saniyeler
+    std::vector<Range> unheardRanges()
+    {
+        std::vector<Range> v;
+        for (auto& t : visibleTracks())
+            for (int sec = 0; sec < TrackState::kBuckets / TrackState::kPerSec; ++sec)
+            {
+                bool known = false;
+                for (int b = sec * TrackState::kPerSec; b < (sec + 1) * TrackState::kPerSec && ! known; ++b)
+                    known = t->peaks[(size_t) b].load (std::memory_order_relaxed) >= 0.f;
+                if (known && ! t->capturedSec ((double) sec, (double) sec + 1.0)) v.push_back ({ juce::jmax (0.0, sec - 0.25), sec + 1.25 });
+            }
+        return v;
     }
 
     // Seçili efektin dinleme / döngü aralığı

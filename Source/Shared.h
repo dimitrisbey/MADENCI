@@ -256,14 +256,14 @@ inline juce::File cacheDir()
 // Tüm instance'lar için ortak ayarlar
 struct Settings
 {
-    std::atomic<bool> autoPrime { false };   // efekt değişince kaynağı MMC ile kendiliğinden tara
+    std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı MMC ile kendiliğinden tara
     std::atomic<double> syncMs { 0.0 };     // imleç gecikmesi: ses cihazı + host tamponu kadar geriden gösterilir
     std::atomic<int> colourMode { 0 };      // DAW track renkleri: 0 kapalı, 1 tam, 2 kısmi (sadece sol başlık)
     static Settings& get() { static Settings s; return s; }
     void save() const
     {
         cacheDir().createDirectory();
-        cacheDir().getChildFile ("settings.txt").replaceWithText ("auto=" + juce::String (autoPrime ? 1 : 0) + "\nsync=" + juce::String (syncMs.load())
+        cacheDir().getChildFile ("settings.txt").replaceWithText ("auto2=" + juce::String (autoPrime ? 1 : 0) + "\nsync=" + juce::String (syncMs.load())
                                                                   + "\ncolor=" + juce::String (colourMode.load()) + "\n");
     }
 private:
@@ -273,6 +273,7 @@ private:
         {
             const auto k = l.upToFirstOccurrenceOf ("=", false, false), v = l.fromFirstOccurrenceOf ("=", false, false);
             
+            if (k == "auto2") autoPrime = v.getIntValue() != 0;   // eski "auto" anahtarı hiç okunmuyordu; yeni anahtar + varsayılan açık
             if (k == "sync") syncMs = juce::jlimit (0.0, 1000.0, v.getDoubleValue());
             if (k == "color") colourMode = juce::jlimit (0, 2, v.getIntValue());
         }
@@ -389,6 +390,7 @@ struct TrackState : std::enable_shared_from_this<TrackState>
     double audioSr = 0.0;                             // önbellekteki sesin sample rate'i (workLock altında)
     std::atomic<double> rate { 0.0 };                 // audioSr'nin UI için okunabilir kopyası
     std::atomic<bool> dirty { false }, calib { false };
+    std::atomic<int> rescanTick { 0 };   // tarama bitti: hazırlıklar taze kaynaktan yeniden üretilsin (arayüz artırır, worker okur)
     std::atomic<double> hostBpm { 0.0 };              // 0 = host vermiyor (son bilinen değer projede saklanır)
 
     // Editör kapanıp açılınca / proje yeniden açılınca kaybolmasın diye editörün değil track'in durumu (sadece message thread)

@@ -61,8 +61,11 @@ static void loadCache (TrackState& t, const juce::String& id)
         {
             const int ci = in.readInt();
             if (in.read (c->d, (int) sizeof (c->d)) != (int) sizeof (c->d) || in.read (fl, (int) sizeof (fl)) != (int) sizeof (fl)) break;
-            if (ci < 0 || ci >= TrackState::kChunks || t.chunk (ci, false) != nullptr) continue;
+            if (ci < 0 || ci >= TrackState::kChunks) continue;
             auto* dst = t.chunk (ci, true);
+            bool any = false;
+            for (int i = 0; i < kPages && ! any; ++i) any = dst->full[i].load() != 0;
+            if (any) continue;   // bellekte gerçekten duyulmuş veri var: taze veri öncelikli
             std::memcpy (dst->d, c->d, sizeof (dst->d));
             for (int i = 0; i < kPages; ++i) dst->full[i].store (fl[i]);
         }
@@ -212,8 +215,9 @@ void MadenciProcessor::refreshPreps (Lane& L)
     { const juce::SpinLock::ScopedLockType l (L.swLock); cur = L.swPub; }
 
     const int tick = L.refreshTick.load();
-    const bool force = tick != L.lastTick;
-    L.lastTick = tick;
+    const int scanTick = st.rescanTick.load();
+    const bool force = tick != L.lastTick || scanTick != L.lastScan;
+    L.lastTick = tick; L.lastScan = scanTick;
     const double bpm = effBpm (st.hostBpm.load());
 
     PrepSet next;
@@ -443,7 +447,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         // Bu blokta çalınacak hazır swell / stutter'lar ve Kalın Ses / Tape Stop / Fan bölgeleri. Efektle birebir eşleşmeyen (eski) hazırlık çalınmaz.
         L.plays.clear();
         L.live.clear();
-        bool endsHere = false;
+        bool endsHere = false, needRender = false;
         for (const auto& e : *L.fx)
         {
             if (e.type != ReverseReverb && e.type != Stutter)
@@ -481,13 +485,18 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             const auto span = k.type == ReverseReverb ? k.n : (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;   // prep penceresi: [lo, hi)
             const auto lo = k.s - span, hi = k.type == ReverseReverb ? k.s + k.n : k.s + stutterTail (k);
             if (lo >= opos + n || hi <= opos) continue;   // bu blokta çalmaz: aramaya / Mod::make'e gerek yok
+            bool have = false;
             for (const auto& p : *L.swCur)
                 if (p->id == e.id)
                 {
                     if (! e.muted && p->key == k && L.plays.size() < L.plays.capacity())
+                    {
                         L.plays.push_back ({ p.get(), e.p[1], Mod::make (e, (double) p->t0, (double) p->d[0].size(), bpm, sr) });
+                        have = true;
+                    }
                     break;
                 }
+            if (! have && ! e.muted && st.captured (k.s, k.n)) needRender = true;   // kaynak önbellekte, hazırlık eksik / eski: worker beklemesin
         }
 
         juce::int64 bk = 0, bkNext = 0;   // bucket ve bir sonrakinin ilk örneği: tin >= bkNext olunca yeniden hesapla
@@ -642,6 +651,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         }
         L.head.store (pos + n - 1);   // worker: ring bu konuma kadar yazıldı
         if (endsHere) ++L.refreshTick;
+        if (needRender) worker.notify();
     }
 
     if (silentNow()) for (int c = 0; c < mainCh; ++c) buffer.clear (c, 0, n);   // kaynak taraması: tarama sırasında vokal duyulmaz
