@@ -198,6 +198,19 @@ namespace Icon
         for (auto& c : d) p.addEllipse (c[0] - .06f, c[1] - .06f, .12f, .12f);
         return p;
     }
+    inline juce::Path fullscreen (bool exit)   // tam ekran: köşe ayraçları dışa (gir) / içe (çık) bakar
+    {
+        juce::Path p;
+        const float s = exit ? -1.f : 1.f, o = exit ? .38f : .16f;
+        for (int k = 0; k < 4; ++k)
+        {
+            const float sx = k & 1 ? -1.f : 1.f, sy = k & 2 ? -1.f : 1.f;
+            const float vx = k & 1 ? 1.f - o : o, vy = k & 2 ? 1.f - o : o;
+            juce::Path q; q.startNewSubPath (vx + sx * s * .26f, vy); q.lineTo (vx, vy); q.lineTo (vx, vy + sy * s * .26f);
+            p.addPath (stroked (q, .10f));
+        }
+        return p;
+    }
     inline juce::Path forParam (const juce::String& n)
     {
         if (n.startsWith ("Dry")) return drop();
@@ -439,29 +452,44 @@ struct Knob : juce::Slider, private juce::Timer
         const double shown = autoLive ? autoValue : getValue();
         const float prop = (float) valueToProportionOfLength (juce::jlimit (getMinimum(), getMaximum(), shown)), ang = a0 + prop * (a1 - a0);
         const bool hot = isMouseOverOrDragging();
+        const auto stroke = [] (float w) { return juce::PathStrokeType (w, juce::PathStrokeType::curved, juce::PathStrokeType::rounded); };
 
+        // halka: çukur yuva + parlayan değer yayı
         juce::Path track, val;
         track.addCentredArc (c.x, c.y, R, R, 0.f, a0, a1, true);
         val.addCentredArc (c.x, c.y, R, R, 0.f, a0, ang, true);
-        g.setColour (Pal::line.brighter (0.25f));
-        g.strokePath (track, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour (juce::Colours::black.withAlpha (0.38f));
+        g.strokePath (track, stroke (5.f));
+        g.setColour (juce::Colours::white.withAlpha (0.07f));
+        g.strokePath (track, stroke (3.f));
         if (prop > 0.001f)
         {
-            g.setColour (col);
-            g.strokePath (val, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour (col.withAlpha (hot ? 0.30f : 0.18f));
+            g.strokePath (val, stroke (8.f));
+            g.setGradientFill (juce::ColourGradient (col.brighter (0.4f), k.getX(), k.getBottom(), col, k.getRight(), k.getY(), false));
+            g.strokePath (val, stroke (3.f));
         }
 
+        // gövde: gölgeli, üstten ışık alan yüzey
         const auto face = k.reduced (9.f);
-        g.setGradientFill (juce::ColourGradient (Pal::field.brighter (hot ? 0.25f : 0.12f), face.getX(), face.getY(), Pal::field.darker (0.3f), face.getRight(), face.getBottom(), false));
+        juce::Path fp; fp.addEllipse (face);
+        juce::DropShadow (juce::Colours::black.withAlpha (0.6f), 10, { 0, 4 }).drawForPath (g, fp);
+        g.setGradientFill (juce::ColourGradient (Pal::field.brighter (hot ? 0.5f : 0.36f), face.getCentreX(), face.getY(),
+                                                 Pal::card.darker (0.5f), face.getCentreX(), face.getBottom(), false));
         g.fillEllipse (face);
-        g.setColour (juce::Colours::white.withAlpha (0.08f));
-        g.drawEllipse (face, 1.f);
-        g.setColour (hot ? juce::Colours::white : Pal::text.withAlpha (0.85f));
-        g.fillPath (icon, icon.getTransformToScaleToFit (face.reduced (face.getWidth() * 0.26f), true));
+        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.32f), 0.f, face.getY(), juce::Colours::white.withAlpha (0.03f), 0.f, face.getBottom(), false));
+        g.drawEllipse (face.reduced (0.5f), 1.f);
+        const auto dish = face.reduced (3.5f);   // içe çökük disk
+        g.setGradientFill (juce::ColourGradient (juce::Colours::black.withAlpha (0.30f), 0.f, dish.getY(), juce::Colours::white.withAlpha (0.05f), 0.f, dish.getBottom(), false));
+        g.fillEllipse (dish);
+        g.setColour (hot ? juce::Colours::white : Pal::text.withAlpha (0.82f));
+        g.fillPath (icon, icon.getTransformToScaleToFit (face.reduced (face.getWidth() * 0.28f), true));
 
-        const float px = c.x + R * std::sin (ang), py = c.y - R * std::cos (ang);   // ibre noktası
+        const float px = c.x + R * std::sin (ang), py = c.y - R * std::cos (ang);   // ibre
+        g.setColour (col.withAlpha (0.4f));
+        g.fillEllipse (px - 5.f, py - 5.f, 10.f, 10.f);
         g.setColour (juce::Colours::white);
-        g.fillEllipse (px - 3.f, py - 3.f, 6.f, 6.f);
+        g.fillEllipse (px - 2.8f, py - 2.8f, 5.6f, 5.6f);
         if (hasAuto)   // otomasyon var: köşede nokta, eğri etkinken dolu beyaz
         {
             g.setColour (autoLive ? juce::Colours::white : col.withAlpha (0.8f));
@@ -473,7 +501,7 @@ struct Knob : juce::Slider, private juce::Timer
         g.setFont (monoFont (12.f));
         g.drawText (fmt ? fmt (shown) : juce::String (shown, decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
         g.setColour (Pal::dim);
-        g.setFont (uiFont (11.5f));
+        g.setFont (uiFont (11.5f).withExtraKerningFactor (0.02f));
         g.drawText (name, txt, juce::Justification::centredTop, false);
     }
 

@@ -769,7 +769,7 @@ public:
 
     bool keyPressed (const juce::KeyPress& k) override
     {
-        if (k == juce::KeyPress::escapeKey) { pop.close(); return true; }
+        if (k == juce::KeyPress::escapeKey) { if (! pop.isVisible()) return false; pop.close(); return true; }
         if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelected(); return true; }
         if (k == juce::KeyPress ('a', juce::ModifierKeys::commandModifier, 0)) { selectAll(); return true; }
         if (k == juce::KeyPress::spaceKey) return handleSpace();
@@ -777,6 +777,7 @@ public:
         return false;
     }
 
+    bool popVisible() const { return pop.isVisible(); }
     void resized() override { pop.setBounds (getLocalBounds()); }
 
 private:
@@ -1306,7 +1307,57 @@ public:
 
 private:
     // Yuvarlak uçlu çubuklar; her 20 ms'lik grup ilk görüldüğünde ortadan büyüyerek belirir
-    void drawWave (juce::Graphics& g, const TrackState& tr, juce::Rectangle<int> r, juce::Colour col)
+    // Cam efekt gövdesi: altındaki waveform hafif bulanık görünür (buzlu cam), üstte renk tonu + parlama.
+    // swell (gx < b.x): solda şeffaftan başlayıp gövdeye aynı camla akar, ayrı kutu / kesişim yok.
+    void drawGlass (juce::Graphics& g, const TrackState& tr, juce::Rectangle<int> lane, juce::Rectangle<float> b, float gx, float rad,
+                    juce::Colour c1, juce::Colour c2, float al)
+    {
+        const bool swell = gx < b.getX() - 1.f;
+        const juce::Rectangle<float> area (gx, b.getY(), b.getRight() - gx, b.getHeight());
+        const auto vis = area.getSmallestIntegerContainer().getIntersection (lane).getIntersection (getLocalBounds());
+        if (vis.isEmpty()) return;
+        const auto ext = vis.expanded (6, 0).getIntersection (lane);   // blur kenarı solmasın
+
+        juce::Image src (juce::Image::ARGB, ext.getWidth(), ext.getHeight(), true, juce::SoftwareImageType()), dst;
+        {
+            juce::Graphics ig (src);
+            ig.setOrigin (-ext.getPosition());
+            drawWave (ig, tr, lane, Pal::wave, false);
+        }
+        juce::ImageEffects::applyGaussianBlurEffect (1.8f, src, dst);
+
+        juce::Image comp (juce::Image::ARGB, vis.getWidth(), vis.getHeight(), true, juce::SoftwareImageType());
+        {
+            juce::Graphics cg (comp);
+            cg.setOrigin (-vis.getPosition());
+            cg.setColour (Pal::lane.withAlpha (0.55f));   // buz: keskin waveform silikleşir
+            cg.fillRect (area);
+            cg.drawImageAt (dst, ext.getX(), ext.getY());
+            cg.setGradientFill (juce::ColourGradient (c1.withAlpha (0.30f), b.getX(), b.getY(), c2.withAlpha (0.20f), b.getRight(), b.getBottom(), false));
+            cg.fillRect (area);
+            cg.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.17f), 0.f, b.getY(), juce::Colours::white.withAlpha (0.f), 0.f, b.getY() + b.getHeight() * 0.55f, false));
+            cg.fillRect (area);
+        }
+        if (swell)   // sol uç şeffaf, gövdeye doğru yumuşakça belirir
+        {
+            juce::Image::BitmapData bd (comp, juce::Image::BitmapData::readWrite);
+            for (int x = 0; x < bd.width; ++x)
+            {
+                const float u = juce::jlimit (0.f, 1.f, ((float) (vis.getX() + x) - gx) / (b.getX() - gx));
+                if (u >= 1.f) break;
+                const float sm = u * u * (3.f - 2.f * u);
+                for (int y = 0; y < bd.height; ++y) ((juce::PixelARGB*) bd.getPixelPointer (x, y))->multiplyAlpha (sm);
+            }
+        }
+        juce::Path shape; shape.addRoundedRectangle (b, rad);
+        if (swell) shape.addRectangle (gx, b.getY(), b.getX() + rad - gx, b.getHeight());   // birleşim: sol köşeler yuvarlanmaz
+        juce::Graphics::ScopedSaveState ss (g);
+        g.reduceClipRegion (shape, {});
+        g.setOpacity (al);
+        g.drawImageAt (comp, vis.getX(), vis.getY());
+    }
+
+    void drawWave (juce::Graphics& g, const TrackState& tr, juce::Rectangle<int> r, juce::Colour col, bool advance = true)
     {
         auto& rv = reveal[&tr];
         if (rv.empty()) rv.assign ((size_t) (TrackState::kBuckets / 4 + 1), 0.f);
@@ -1316,7 +1367,7 @@ private:
         for (int gi = gA; gi <= gB; ++gi)
         {
             float& s = rv[(size_t) gi];
-            if (s >= 1.f) continue;
+            if (s >= 1.f || ! advance) continue;
             bool heard = false;
             for (int b = gi * 4; b < gi * 4 + 4; ++b) heard |= tr.peaks[(size_t) b].load (std::memory_order_relaxed) >= 0.f;
             if (heard) { s = juce::jmin (1.f, s + 0.08f); animating = true; }
@@ -1433,13 +1484,7 @@ private:
             const float al = (ready ? 1.f : 0.55f) * (e.muted ? 0.8f : 1.f);
             const float rad = juce::jmin (14.f, b.getHeight() * 0.5f);
 
-            if (e.type == ReverseReverb)   // swell bölgesi (efektten önce)
-            {
-                const float gx = (float) timeToX (e.start - leadSeconds (e, bpm));
-                g.setGradientFill (juce::ColourGradient (c1.withAlpha (0.f), gx, 0.f, c1.withAlpha (0.38f * al), b.getX(), 0.f, false));
-                g.fillRoundedRectangle (gx, b.getY(), b.getX() - gx + rad, b.getHeight(), rad);
-            }
-            else if (e.type == Stutter)   // vokal girmeden önceki tekrarlar: nota ızgarasına oturan dilimler
+            if (e.type == Stutter)   // vokal girmeden önceki tekrarlar: nota ızgarasına oturan dilimler
             {
                 const double slice = stutterSlice (e.div, bpm), seg = srcSeconds (e, bpm);
                 const int reps = stutterReps (e, bpm);
@@ -1471,13 +1516,52 @@ private:
                 g.drawRoundedRectangle (b.expanded (3.f), rad + 3.f, 3.f);
             }
             juce::Path bp; bp.addRoundedRectangle (b, rad);
-            // yarı saydam gradient: efektin içinden waveform görünür
-            g.setGradientFill (juce::ColourGradient (c1.withAlpha (0.34f * al), b.getX(), b.getY(), c2.withAlpha (0.22f * al), b.getRight(), b.getBottom(), false));
-            g.fillPath (bp);
-            g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.08f), 0.f, b.getY(), juce::Colours::white.withAlpha (0.f), 0.f, b.getY() + b.getHeight() * 0.5f, false));
-            g.fillPath (bp);
-            g.setColour (sel ? juce::Colours::white : c1.withAlpha (0.85f * al));
-            g.strokePath (bp, juce::PathStrokeType (sel ? 1.8f : 1.2f));
+            const bool rr = e.type == ReverseReverb;
+            const float gx = rr ? juce::jmin ((float) timeToX (e.start - leadSeconds (e, bpm)), b.getX() - 2.f) : b.getX();
+            drawGlass (g, *tr, r, b, gx, rad, c1, c2, al);
+
+            // cam kenarı: üstte parlak, altta efekt renginde. Swell'in sol kenarı yok, üst / alt çizgiler şeffaftan belirir
+            const auto rim = sel ? juce::Colours::white : c1.withAlpha (0.8f * al);
+            if (rr)
+            {
+                const float hp = juce::MathConstants<float>::halfPi;
+                juce::Path edge;
+                edge.startNewSubPath (gx, b.getY());
+                edge.lineTo (b.getRight() - rad, b.getY());
+                edge.addCentredArc (b.getRight() - rad, b.getY() + rad, rad, rad, 0.f, 0.f, hp, false);
+                edge.lineTo (b.getRight(), b.getBottom() - rad);
+                edge.addCentredArc (b.getRight() - rad, b.getBottom() - rad, rad, rad, 0.f, hp, 2.f * hp, false);
+                edge.lineTo (gx, b.getBottom());
+                g.setGradientFill (juce::ColourGradient (rim.withAlpha (0.f), gx, 0.f, rim, b.getX(), 0.f, false));
+                g.strokePath (edge, juce::PathStrokeType (sel ? 1.8f : 1.2f));
+            }
+            else
+            {
+                g.setGradientFill (juce::ColourGradient (sel ? juce::Colours::white : juce::Colours::white.withAlpha (0.5f * al), 0.f, b.getY(), sel ? juce::Colours::white : c1.withAlpha (0.55f * al), 0.f, b.getBottom(), false));
+                g.strokePath (bp, juce::PathStrokeType (sel ? 1.8f : 1.2f));
+            }
+
+            // ortada yarı saydam ikon(lar): ana efekt, ardından eklenen katmanlar / FAN
+            {
+                std::vector<int> types { e.type };
+                for (const auto& sub : e.subs) types.push_back (sub.type);
+                if (e.fan && e.type != Fan) types.push_back (Fan);
+                const float gap = 8.f;
+                float isz = juce::jmin (b.getHeight() * 0.46f, 30.f);
+                const float need = (float) types.size() * isz + (float) (types.size() - 1) * gap;
+                if (need > b.getWidth() - 14.f) isz = juce::jmax (0.f, (b.getWidth() - 14.f - (float) (types.size() - 1) * gap) / (float) types.size());
+                if (isz >= 10.f)
+                {
+                    float x = b.getCentreX() - ((float) types.size() * isz + (float) (types.size() - 1) * gap) * 0.5f;
+                    g.setColour (juce::Colours::white.withAlpha ((e.muted ? 0.26f : 0.42f) * al));
+                    for (int ty : types)
+                    {
+                        const auto ip = Icon::fx (ty);
+                        g.fillPath (ip, ip.getTransformToScaleToFit (juce::Rectangle<float> (isz, isz).withPosition (x, b.getCentreY() - isz * 0.5f), true));
+                        x += isz + gap;
+                    }
+                }
+            }
 
             // fade-in / fade-out: köşeden sürüklenir; gölgeli üçgen + çizgi, ucunda tutamaç
             const bool canFade = b.getWidth() >= 30.f && b.getHeight() >= 18.f;
@@ -1515,25 +1599,6 @@ private:
                 g.fillEllipse (b.getRight() - fw2 - 3.5f, b.getY() - 3.5f, 7.f, 7.f);
             }
 
-            if (b.getWidth() > 46.f)
-            {
-                juce::String label = TR (fxInfo (e.type).name);
-                if (e.type == Stutter) label << "  " << noteDef (e.div).name << " ×" << stutterReps (e, bpm);
-                if (e.fan) label << "  " << (e.type == Fan ? "" : "FAN ") << noteDef (e.fanDiv).name;
-                if (e.type == Delay) label << "  " << noteDef (e.div).name << " ×" << delayReps (e, bpm);
-                if (e.dark) label << "  KARANLIK";
-                if (e.type == Delay && e.pingPong) label << "  PING PONG";
-                if (e.type == ReverseReverb) label << "  " << kRevModeNames[juce::jlimit (0, 3, e.mode)];
-                if (e.type == Stutter && e.reverb > 0.f) label << "  REVERB";
-                for (const auto& sub : e.subs) label << "  +" << TR (fxInfo (sub.type).name).toUpperCase();
-                if (e.wet < 0.995f || hasWet (e)) label << "  WET";
-                if (hasPan (e) || e.panPos != 0.f) label << "  PAN";
-                if (hasLvl (e)) label << "  VOL";
-                if (hasAc (e)) label << "  AUTO";
-                g.setColour (juce::Colours::white.withAlpha (e.muted ? 0.65f : 0.96f));
-                g.setFont (uiFont (11.5f, true));
-                g.drawText (label, b.reduced (11.f, 0.f).withHeight (juce::jmin (24.f, b.getHeight())).toNearestInt(), juce::Justification::centredLeft, true);
-            }
             if (sel)   // yeniden boyutlandırma tutamaçları
             {
                 g.setColour (juce::Colours::white.withAlpha (0.9f));

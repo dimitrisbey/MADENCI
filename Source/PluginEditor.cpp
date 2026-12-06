@@ -8,6 +8,7 @@ void spaceHookRemove (MadenciEditor&);
 #else
 inline void spaceHookAdd (MadenciEditor&) {}
 inline void spaceHookRemove (MadenciEditor&) {}
+void MadenciEditor::applyNativeFullscreen() {}
 #endif
 
 // Otomasyon: efekt sesinin başından sonuna 64 noktalı eğri, her kontrol için (ki = FxCard::k indeksi, bkz. curveOf). Fareyle çiz, çift tık = sıfırla.
@@ -125,11 +126,14 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     redoBtn.icon = Icon::redo();  redoBtn.setTooltip (TR ("İleri al (Ctrl+Y / Ctrl+Shift+Z)"));
     undoBtn.onClick = [this] { stepHistory (false); };
     redoBtn.onClick = [this] { stepHistory (true); };
-    for (auto* b : { &prevBtn, &playBtn, &loopBtn, &undoBtn, &redoBtn }) addAndMakeVisible (b);
+    fullBtn.icon = Icon::fullscreen (false);
+    fullBtn.setTooltip (TR ("Tam ekran (F11 / F). Çıkış: Esc"));
+    fullBtn.onClick = [this] { toggleFullscreen(); };
+    for (auto* b : { &prevBtn, &playBtn, &loopBtn, &undoBtn, &redoBtn, &fullBtn }) addAndMakeVisible (b);
 
     // Boşluk her zaman transport'a gitsin: düğmeler odağı (ve Boşluk'la "tıklanmayı") kapmasın, odak editörde / timeline'da kalsın
     setWantsKeyboardFocus (true);
-    for (auto* b : std::initializer_list<juce::Button*> { &prevBtn, &playBtn, &loopBtn, &undoBtn, &redoBtn, &scanBtn }) b->setWantsKeyboardFocus (false);
+    for (auto* b : std::initializer_list<juce::Button*> { &prevBtn, &playBtn, &loopBtn, &undoBtn, &redoBtn, &fullBtn, &scanBtn }) b->setWantsKeyboardFocus (false);
     spaceHookAdd (*this);
 
     timeLabel.setFont (monoFont (16.f));
@@ -160,7 +164,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     addAndMakeVisible (scanBtn);
 
     // efekt kontrolleri (sağdan kayan kartlar)
-    addChildComponent (panel);
+    timeline.addChildComponent (panel);   // timeline'ın içinde: sağ tık menüsü (Pop) açılırken en öne gelir, panelin üstüne binmez
     panel.onClose = [self = juce::Component::SafePointer<MadenciEditor> (this)] (int ci)   // MSVC: iç lambda'da 'this' dış lambda sayılıyordu
     {
         juce::MessageManager::callAsync ([self, ci] { if (self != nullptr) self->removeCard (ci); });   // kart kendi tıklamasında silinmesin
@@ -179,10 +183,14 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
 
     setSize (1120, 680);
     setResizable (true, true);
-    setResizeLimits (980, 520, 2400, 1400);
+    setResizeLimits (980, 520, 7680, 4320);   // üst sınır tam ekran (8K'ya kadar) için geniş
 }
 
-MadenciEditor::~MadenciEditor() { spaceHookRemove (*this); stopTimer(); setLookAndFeel (nullptr); }
+MadenciEditor::~MadenciEditor()
+{
+    if (fullscreen) { fullscreen = false; applyNativeFullscreen(); }   // host penceresi çerçevesiyle geri verilsin
+    spaceHookRemove (*this); stopTimer(); setLookAndFeel (nullptr);
+}
 
 bool MadenciEditor::keyPressed (const juce::KeyPress& k)
 {
@@ -191,12 +199,34 @@ bool MadenciEditor::keyPressed (const juce::KeyPress& k)
     // Ctrl+Z geri al, Ctrl+Y / Ctrl+Shift+Z ileri al (macOS'ta Cmd). Yapılacak bir şey yoksa tuş tüketilmez, DAW'ın kendi Undo'su çalışır.
     const auto m = k.getModifiers();
     const int c = k.getKeyCode() < 256 ? (int) juce::CharacterFunctions::toLowerCase ((juce::juce_wchar) k.getKeyCode()) : 0;
+    if (k == juce::KeyPress::F11Key || (c == 'f' && ! m.isAnyModifierKeyDown())) { toggleFullscreen(); return true; }
+    if (k == juce::KeyPress::escapeKey && fullscreen) { toggleFullscreen(); return true; }
     if (m.isCommandDown() && ! m.isAltDown())
     {
         if (c == 'z') return stepHistory (m.isShiftDown());
         if (c == 'y' && ! m.isShiftDown()) return stepHistory (true);
     }
     return false;
+}
+
+void MadenciEditor::toggleFullscreen()
+{
+    const auto& ds = juce::Desktop::getInstance().getDisplays();
+    const auto* d = ds.getDisplayForRect (getScreenBounds());
+    if (d == nullptr) d = ds.getPrimaryDisplay();
+    if (d == nullptr) return;
+
+    const bool go = ! fullscreen;
+    if (go) { savedW = getWidth(); savedH = getHeight(); }
+    fullscreen = go;
+    fullBtn.icon = Icon::fullscreen (go);
+    fullBtn.setToggleState (go, juce::dontSendNotification);
+    fullBtn.repaint();
+
+    applyNativeFullscreen();   // önce pencere (çerçeve + konum), sonra içerik boyutu; host bazen boyutu kendi ayarlar, o yüzden bir kez daha
+    if (go) { const auto a = d->totalArea; setSize (a.getWidth(), a.getHeight()); }
+    else setSize (savedW, savedH);
+    juce::Timer::callAfterDelay (150, [safe = juce::Component::SafePointer<MadenciEditor> (this)] { if (safe != nullptr) safe->applyNativeFullscreen(); });
 }
 
 bool MadenciEditor::stepHistory (bool redo)
@@ -499,12 +529,14 @@ void MadenciEditor::resized()
 
     scanBtn.setBounds (top.removeFromRight (70));
     top.removeFromRight (6);
+    fullBtn.setBounds (top.removeFromRight (34));
+    top.removeFromRight (4);
     colourBtn.setBounds (top.removeFromRight (34));
 
-    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 6 - 34 - 8), 34);
+    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 6 - 34 - 4 - 34 - 8), 34);
 
     timeline.setBounds (a);
-    panel.setArea (a);
+    panel.setArea (timeline.getLocalBounds());
 }
 
 #if JUCE_WINDOWS
@@ -525,6 +557,7 @@ namespace
     std::vector<MadenciEditor*> gHooked;   // sadece message thread (kanca da orada çalışır)
     HHOOK gHook = nullptr;
     int gHistKey = 0;   // kancanın yuttuğu Undo / Redo tuşu (bırakılması da yutulur)
+    int gFsKey = 0;     // kancanın yuttuğu F11 / F / Esc tuşu (tekrarı ve bırakılması da yutulur)
 
     LRESULT CALLBACK spaceHookProc (int code, WPARAM wp, LPARAM lp)
     {
@@ -554,7 +587,67 @@ namespace
                     }
             }
         }
+        // F11 / F: tam ekran aç-kapa, Esc: tam ekrandan çık. Sadece odak bizim penceredeyse ve bir metin kutusu değilse; Ctrl / Alt / Shift ile olanlar DAW'a gider
+        if (code == HC_ACTION && (wp == VK_F11 || wp == 'F' || wp == VK_ESCAPE))
+        {
+            if (gFsKey == (int) wp && (up || repeat)) { if (up) gFsKey = 0; return 1; }
+            const bool mod = (GetKeyState (VK_CONTROL) & 0x8000) || (GetKeyState (VK_MENU) & 0x8000) || (GetKeyState (VK_SHIFT) & 0x8000);
+            if (! up && ! mod)
+                for (auto* e : gHooked)
+                    if (e->wantsSpace() && e->wantsFullscreenKey ((int) wp))
+                    {
+                        gFsKey = (int) wp;
+                        juce::MessageManager::callAsync ([w = juce::Component::SafePointer<MadenciEditor> (e)] { if (w != nullptr) w->toggleFullscreen(); });
+                        return 1;
+                    }
+        }
         return CallNextHookEx (nullptr, code, wp, lp);
+    }
+}
+
+bool MadenciEditor::wantsFullscreenKey (int vk) const
+{
+    return vk != VK_ESCAPE || (fullscreen && ! timeline.popVisible());
+}
+
+// Tam ekran (fullscreen true): host'un üst pencerenin başlık / kenarlığı kaldırılıp monitörün tamamına oturtulur; false: eski stil ve konum geri gelir.
+// Hem açarken hem 150 ms sonra çağrılır; host kendi boyutlandırmasıyla araya girse bile sonuç aynı kalır.
+void MadenciEditor::applyNativeFullscreen()
+{
+    auto* peer = getPeer();
+    HWND root = nullptr;
+    if (peer != nullptr)
+    {
+        auto* me = (HWND) peer->getNativeHandle();
+        root = GetAncestor (me, GA_ROOT);
+        if (root == nullptr) root = me;
+    }
+    if (fullscreen)
+    {
+        if (root == nullptr) return;
+        if (rootWnd == nullptr)   // ilk çağrı: eski durumu sakla, çerçeveyi kaldır
+        {
+            RECT wr; GetWindowRect (root, &wr);
+            savedRect = { wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top };
+            savedStyle = (juce::int64) GetWindowLongPtr (root, GWL_STYLE);
+            rootWnd = root;
+            SetWindowLongPtr (root, GWL_STYLE, (LONG_PTR) savedStyle & ~(LONG_PTR) (WS_CAPTION | WS_THICKFRAME));
+        }
+        MONITORINFO mi { sizeof (mi) };
+        if (GetMonitorInfo (MonitorFromWindow ((HWND) rootWnd, MONITOR_DEFAULTTONEAREST), &mi))
+            SetWindowPos ((HWND) rootWnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                          mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    }
+    else if (rootWnd != nullptr)
+    {
+        auto* w = (HWND) rootWnd;
+        if (IsWindow (w))
+        {
+            SetWindowLongPtr (w, GWL_STYLE, (LONG_PTR) savedStyle);
+            SetWindowPos (w, nullptr, savedRect.getX(), savedRect.getY(), savedRect.getWidth(), savedRect.getHeight(),
+                          SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        rootWnd = nullptr;
     }
 }
 
