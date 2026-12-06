@@ -1012,7 +1012,7 @@ private:
         std::shared_ptr<TrackState> t; Effect e;
         if (! getSelected (t, e)) return false;
         r.a = juce::jmax (0.0, e.start - leadSeconds (e, effBpm (t->hostBpm)) - 0.6);
-        r.b = e.start + (e.type == ReverseReverb || e.type == GangVocal ? e.length : juce::jmin (e.length, 1.0)) + 0.8 + (e.type == Delay ? juce::jmin (4.0, delayReps (e, effBpm (t->hostBpm)) * stutterSlice (e.div, effBpm (t->hostBpm))) : 0.0);
+        r.b = e.start + (e.type == ReverseReverb || e.type == Harmony ? e.length : juce::jmin (e.length, 1.0)) + 0.8 + (e.type == Delay ? juce::jmin (4.0, delayReps (e, effBpm (t->hostBpm)) * stutterSlice (e.div, effBpm (t->hostBpm))) : 0.0);
         return true;
     }
 

@@ -11,7 +11,7 @@
 
 #define TR(s) juce::String::fromUTF8 (s)
 
-enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, Delay = 5, Phone = 6, GangVocal = 7, NumFx = 8 };
+enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, Delay = 5, Phone = 6, Harmony = 7, NumFx = 8 };
 
 struct ParamDef { const char* name; float mn, mx, def, step; const char* unit = nullptr; };
 struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[3]; int n; double defLen, maxLen; };   // n: efektin kendi kontrol sayısı
@@ -30,8 +30,8 @@ inline const FxInfo& fxInfo (int t)
         { "Delay",          0xff0a84ff, { { "Tekrar", 1.f, 8.f, 3.f, 1.f, " ×" }, { "Seviye", 0.0f, 1.5f, 0.7f, 0.01f } }, 2, 0.4, 3.0 },
         // Telefon: Mod knob'u ile Phone / Radio / Walkie-Talkie / Amplifier karakterleri (Effect::mode)
         { "Telefon",        0xffffd60a, { { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 1, 1.0, 600.0 },
-        // Gang Vocal: Voices (2..32) / Depth (%) / Seviye; Randomness, Mod (OMG / HARMONY) ve Scale kendi knob'larında. Bölgenin kaynağından önceden render edilir
-        { "Gang Vocal",     0xffff6b9d, { { "Voices", 2.f, 32.f, 8.f, 1.f }, { "Depth", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 1.5, 12.0 }
+        // Harmony: Voices (1..8) / Width (%) / Seviye; Humanize ve Scale kendi knob'larında. Bölgenin kaynağından önceden render edilir (lead + akor tonlarındaki armoni sesleri)
+        { "Harmony",        0xffff6b9d, { { "Voices", 1.f, 8.f, 3.f, 1.f }, { "Width", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 1.5, 12.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
 }
@@ -69,10 +69,10 @@ struct Effect
     float wc[kPanN] = {};               // DRY/WET otomasyonu (0 = knob değeri, -1 = kuru, +1 = tam efekt), bkz. wetGain
     float ac[kNumKnobs][kPanN] = {};    // diğer kontrollerin otomasyonu (0 = knob değeri, -1 = alt sınır, +1 = üst sınır), bkz. curveOf / autoKnob
     bool pingPong = false;              // Delay: yankılar sırayla sol / sağdan gelir
-    int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate. Telefon: 0 phone, 1 radio, 2 walkie-talkie, 3 amplifier. Gang Vocal: 0 OMG, 1 HARMONY
+    int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate. Telefon: 0 phone, 1 radio, 2 walkie-talkie, 3 amplifier. Harmony: kullanılmaz
     float tail = 0.5f;                  // Reverse Reverb: kuyruk (0..1), bkz. revTailSec
-    float rnd = 0.3f;                   // Gang Vocal: Randomness (0 = sesler arası gecikme yok)
-    int scale = 24;                     // Gang Vocal: 0..11 majör (C..B), 12..23 minör, 24 = otomatik (kaynaktan bulunur)
+    float rnd = 0.3f;                   // Harmony: Humanize (zamanlama + perde dalgası)
+    int scale = 24;                     // Harmony: 0..11 majör (C..B), 12..23 minör, 24 = otomatik (kaynaktan bulunur)
     float fanSmooth = 2.f;              // FAN geçiş süresi (ms): açık <-> kapalı yumuşatma
     float reverb = 0.f;                 // Stutter: tekrarlara reverb (0 = yok, 1 = tam)
     int parent = 0;                     // yalnızca motor listesinde (flattenFx): alt efektin ana efektinin id'si, 0 = ana efekt
@@ -118,12 +118,10 @@ inline const ParamDef kPingPong { "Ping Pong", 0.f, 1.f, 0.f, 1.f };
 inline const ParamDef kReverb { "Reverb", 0.f, 100.f, 0.f, 1.f, "%" };
 inline const ParamDef kDark { "Karanlık", 0.f, 1.f, 0.f, 1.f };
 inline const ParamDef kTail { "Kuyruk", 0.f, 100.f, 50.f, 1.f, "%" };
-inline const ParamDef kRandom { "Randomness", 0.f, 100.f, 30.f, 1.f, "%" };
+inline const ParamDef kRandom { "Humanize", 0.f, 100.f, 30.f, 1.f, "%" };
 inline const ParamDef kScale { "Scale", 0.f, 24.f, 24.f, 1.f };
-inline const ParamDef kGangMode { "Mod", 0.f, 1.f, 0.f, 1.f };
 inline const char* const kRevModeNames[4] = { "CHAMBER", "HALL", "ROOM", "PLATE" };
 inline const char* const kPhoneModeNames[4] = { "PHONE", "RADIO", "WALKIE", "AMP" };
-inline const char* const kGangModeNames[2] = { "OMG", "HARMONY" };
 inline juce::String scaleName (int v)
 {
     static const char* const n[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
@@ -133,8 +131,8 @@ inline juce::String scaleName (int v)
 
 // Reverse Reverb kuyruğu (sn): knob 0..1 -> 0.1 .. 6 sn (üstel), 0.5 ~ 0.77 sn
 inline double revTailSec (float tn) { return 0.1 * std::pow (60.0, (double) juce::jlimit (0.f, 1.f, tn)); }
-constexpr double kGangTail = 1.2;   // Gang Vocal: uzaktaki seslerin reverb kuyruğu (bölgenin sonundan sonra, sn)
-inline bool isPrepType (int t) { return t == ReverseReverb || t == Stutter || t == GangVocal; }   // kaynaktan önceden render edilen efektler
+constexpr double kHarmonyTail = 0.15;   // Harmony: gecikmeli seslerin bölge sonundan sonraki kuyruğu (sn)
+inline bool isPrepType (int t) { return t == ReverseReverb || t == Stutter || t == Harmony; }   // kaynaktan önceden render edilen efektler
 
 // FAN kazancı: cycles = döngü sayısı (1 döngü = bir nota süresi). Yarım döngü açık, yarısı kapalı; geçişler 'edge' (döngü oranı, en çok 0.5) kadar sürer:
 // ph 0..edge yükselir, 0.5..0.5+edge alçalır. Açık alan hep 0.5 döngü. Mod::apply ile aynı şekil.
@@ -192,7 +190,7 @@ inline KnobRange knobRange (const Effect& e, int ki)
     switch (ki)
     {
         case 3:  return { e.fanDepth, 0.f, 1.f };
-        case 5:  return { (float) e.mode, 0.f, e.type == GangVocal ? 1.f : 3.f };
+        case 5:  return { (float) e.mode, 0.f, e.type == Harmony ? 1.f : 3.f };
         case 7:  return { e.pingPong ? 1.f : 0.f, 0.f, 1.f };
         case 8:  return { e.fanSmooth, 0.f, 300.f };
         case 9:  return { e.reverb, 0.f, 1.f };
@@ -253,7 +251,7 @@ inline double srcSeconds (const Effect& e, double bpm)
 {
     if (e.type == ReverseReverb) return juce::jmin (e.length, 30.0);
     if (e.type == Stutter) return juce::jmin (e.length, stutterSlice (e.div, bpm));
-    if (e.type == GangVocal) return juce::jmin (e.length, 12.0);
+    if (e.type == Harmony) return juce::jmin (e.length, 12.0);
     return 0.0;
 }
 // Efektin başlangıcından ÖNCE çalan süre (swell / stutter tekrarları)
@@ -269,7 +267,7 @@ inline void modWindow (const Effect& e, double start, double length, double bpm,
 {
     a = start; b = start + length;
     if (e.type == ReverseReverb) { a = start - leadSeconds (e, bpm); b = start + juce::jmin (length, 30.0); }
-    else if (e.type == GangVocal) { a = start; b = start + juce::jmin (length, 12.0) + kGangTail; }
+    else if (e.type == Harmony) { a = start; b = start + juce::jmin (length, 12.0) + kHarmonyTail; }
     else if (e.type == Stutter) { a = start - leadSeconds (e, bpm); b = start + (autoKnob (e, 9, 0.0) > 0.f ? 1.5 : 0.0); }
     else if (e.type == TapeStop) a = juce::jmin (b - 0.02, start + (double) autoKnob (e, 0, 0.0) * 0.001);
     else if (e.type == Delay) { const double d = stutterSlice (e.div, bpm); a = start + d; b = start + length + d * delayReps (e, bpm); }

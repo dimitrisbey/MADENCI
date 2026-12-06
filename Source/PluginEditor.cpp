@@ -311,7 +311,7 @@ void MadenciEditor::bindCard (int ci)
     for (int i = 0; i < 3; ++i) bind (i, [i] (Effect& f, float v) { setParam (f, i, v); });
     bind (3, [] (Effect& f, float v) { f.fanDepth = v; });
     bind (4, [] (Effect& f, float v) { f.panPos = v * 0.01f; });
-    bind (5, [] (Effect& f, float v) { f.mode = juce::jlimit (0, f.type == GangVocal ? 1 : 3, juce::roundToInt (v)); });
+    bind (5, [] (Effect& f, float v) { f.mode = juce::jlimit (0, 3, juce::roundToInt (v)); });
     bind (6, [] (Effect& f, float v) { f.wet = juce::jlimit (0.f, 1.f, v * 0.01f); });
     bind (7, [] (Effect& f, float v) { f.pingPong = v > 0.5f; });
     bind (8, [] (Effect& f, float v) { f.fanSmooth = v; });
@@ -393,21 +393,19 @@ void MadenciEditor::refreshPanel()
         setup (c.k[3], kFanDepth, fanCol);
         c.k[4].setVisible (! fanCard);
         setup (c.k[4], panDef, c.accent);
-        const bool gangCard = ! fanCard && x.type == GangVocal;
-        c.k[5].setVisible (! fanCard && (x.type == ReverseReverb || x.type == Phone || gangCard));
-        setup (c.k[5], gangCard ? kGangMode : kRevMode, c.accent);
-        c.k[5].toggle = gangCard;   // OMG / HARMONY: tık = değiştir
-        c.k[5].setScrollWheelEnabled (! gangCard);
+        const bool harmCard = ! fanCard && x.type == Harmony;
+        c.k[5].setVisible (! fanCard && (x.type == ReverseReverb || x.type == Phone));
+        setup (c.k[5], kRevMode, c.accent);
         c.k[5].fmt = [t = x.type] (double v)
         {
             const int i = juce::roundToInt (v);
-            return juce::String (t == GangVocal ? kGangModeNames[juce::jlimit (0, 1, i)] : t == Phone ? kPhoneModeNames[juce::jlimit (0, 3, i)] : kRevModeNames[juce::jlimit (0, 3, i)]);
+            return juce::String (t == Phone ? kPhoneModeNames[juce::jlimit (0, 3, i)] : kRevModeNames[juce::jlimit (0, 3, i)]);
         };
         c.k[11].setVisible (! fanCard && x.type == ReverseReverb);
         setup (c.k[11], kTail, c.accent);
-        c.k[12].setVisible (gangCard);
+        c.k[12].setVisible (harmCard);
         setup (c.k[12], kRandom, c.accent);
-        c.k[13].setVisible (gangCard);
+        c.k[13].setVisible (harmCard);
         setup (c.k[13], kScale, c.accent);
         c.k[6].setVisible (! fanCard);
         setup (c.k[6], kDryWet, c.accent);
@@ -441,7 +439,7 @@ static bool autoShown (const Effect& x, int ki, double start, double length, dou
     if (now < a || now > b) return false;
     double u = b > a ? (now - a) / (b - a) : 0.0;
     if ((x.type == ReverseReverb && (ki == 0 || ki == 5 || ki == 11)) || (x.type == Stutter && (ki == 0 || ki == 9)) || (x.type == TapeStop && ki < 2)
-        || (x.type == GangVocal && (ki == 0 || ki == 1 || ki == 5 || ki == 12 || ki == 13)))
+        || (x.type == Harmony && (ki == 0 || ki == 1 || ki == 12 || ki == 13)))
         u = x.type == TapeStop && ki == 1 ? 1.0 : 0.0;
     if (ki == 4) out = juce::jlimit (-1.f, 1.f, curveAt (x.pan, u) + x.panPos) * 100.0;
     else if (ki == 6) out = wetGain (x.wc, x.wet, u) * 100.0;

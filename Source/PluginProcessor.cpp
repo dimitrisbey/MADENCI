@@ -1,7 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "History.h"
-#include "Gang.h"
+#include "Harmony.h"
 
 static constexpr int kMagic = 0x3243444d;   // "MDC2" (5 ms dilimli waveform + sayfa bayraklı kaynak ses)
 static constexpr int kPages = TrackState::kChunk >> TrackState::kPageBits;
@@ -185,10 +185,10 @@ MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) cons
     k.n = (juce::int64) std::llround (srcSeconds (e, bpm) * sr);
     // Önceden render edilen değerler (Oda, Mod, Tekrar, Reverb) otomasyon eğrisinin başlangıcındaki değerle üretilir: render sırasında eğri izlenemez
     if (e.type == ReverseReverb) { k.a = autoKnob (e, 0, 0.0); k.div = juce::jlimit (0, 3, juce::roundToInt (autoKnob (e, 5, 0.0))); k.rv = juce::jlimit (0.f, 1.f, autoKnob (e, 11, 0.0)); }   // div: reverb modu, rv: kuyruk
-    else if (e.type == GangVocal)   // a: ses sayısı, div: mod + 2 * scale, rv: depth, b: randomness
+    else if (e.type == Harmony)   // a: ses sayısı, div: scale, rv: width, b: humanize
     {
-        k.a = (float) juce::jlimit (2, 32, juce::roundToInt (autoKnob (e, 0, 0.0)));
-        k.div = juce::jlimit (0, 1, juce::roundToInt (autoKnob (e, 5, 0.0))) + 2 * juce::jlimit (0, 24, juce::roundToInt (autoKnob (e, 13, 0.0)));
+        k.a = (float) juce::jlimit (1, 8, juce::roundToInt (autoKnob (e, 0, 0.0)));
+        k.div = juce::jlimit (0, 24, juce::roundToInt (autoKnob (e, 13, 0.0)));
         k.rv = juce::jlimit (0.f, 1.f, autoKnob (e, 1, 0.0) * 0.01f); k.b = juce::jlimit (0.f, 1.f, autoKnob (e, 12, 0.0));
     }
     else { k.a = (float) stutterReps (e, bpm); k.div = e.div; k.bpm = bpm; k.rv = autoKnob (e, 9, 0.0); }
@@ -241,7 +241,7 @@ void MadenciProcessor::refreshPreps (Lane& L)
         for (const auto& w : *cur) if (w->id == e.id) p = w;
         // Kaynak ring'de varsa (ileri bakış: host sesi kLookSec önden verir) efekt koyulduğu / değiştirildiği anda render edilir. Tarama yok.
         if ((p == nullptr || ! (p->key == k) || force) && k.n > 0)
-            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k, p) : e.type == GangVocal ? renderGang (L, e, k, p) : renderStutter (L, e, k, p)) { if (n != p) changed = true; p = n; }
+            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k, p) : e.type == Harmony ? renderHarmony (L, e, k, p) : renderStutter (L, e, k, p)) { if (n != p) changed = true; p = n; }
         if (p != nullptr) next.push_back (p);
         st.setReady (e.id, p != nullptr && p->key == k);   // soluk = kaynak henüz hiç duyulmadı
     }
@@ -345,12 +345,12 @@ juce::int64 MadenciProcessor::prepBefore (const Key& k) const
 juce::int64 MadenciProcessor::prepAfter (const Key& k) const
 {
     if (k.type == ReverseReverb) return k.n;
-    if (k.type == GangVocal) return k.n + (juce::int64) std::llround (kGangTail * sr);
+    if (k.type == Harmony) return k.n + (juce::int64) std::llround (kHarmonyTail * sr);
     return stutterTail (k);
 }
 
-// Gang Vocal: bölgenin kaynağı (mono) -> perde izi (YIN) -> her ses kendi karakteri / perdesi / gecikmesi / konumuyla -> stereo. Bkz. Gang.h
-std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderGang (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
+// Harmony: bölgenin kaynağı (mono) -> perde izi (YIN) -> lead + akor tonlarında armoni sesleri (kendi perdesi / formantı / gecikmesi / konumu) -> stereo. Bkz. Harmony.h
+std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderHarmony (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
     const auto n = k.n;
     std::vector<float> src ((size_t) n);
@@ -360,7 +360,7 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderGang (Lane
 
     auto p = std::make_shared<Prep>();
     p->id = e.id; p->key = k; p->t0 = k.s; p->srcHash = h;
-    gang::render (src, sr, (int) k.a, k.div & 1, k.div >> 1, k.rv, k.b, (int) std::llround (kGangTail * sr), p->d[0], p->d[1]);
+    harmony::render (src, sr, (int) k.a, k.div, k.rv, k.b, (int) std::llround (kHarmonyTail * sr), p->d[0], p->d[1]);
     return p;
 }
 
@@ -918,7 +918,7 @@ static Effect readEffect (const juce::XmlElement& x, int ver)
     e.dark = x.getBoolAttribute ("dark", false);
     e.wet = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("wet", 1.0));
     e.pingPong = x.getBoolAttribute ("pp", false);
-    e.mode = juce::jlimit (0, type == GangVocal ? 1 : 3, x.getIntAttribute ("mode", 0));
+    e.mode = juce::jlimit (0, 3, x.getIntAttribute ("mode", 0));
     e.tail = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("tail", 0.5));
     e.rnd = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("rnd", 0.3));
     e.scale = juce::jlimit (0, 24, x.getIntAttribute ("scl", 24));

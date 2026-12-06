@@ -248,7 +248,7 @@ namespace Icon
     }
 }
 
-namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : t == GangVocal ? crowd() : fan(); } }
+namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : t == Harmony ? crowd() : fan(); } }
 
 struct IconButton : juce::Button
 {

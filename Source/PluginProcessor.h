@@ -264,11 +264,11 @@ private:
     {
         int type = -1;
         juce::int64 s = 0, n = 0;   // kaynak başlangıcı / uzunluğu (örnek)
-        float a = 0.f;              // reverse reverb: oda, stutter: tekrar sayısı, gang vocal: ses sayısı
+        float a = 0.f;              // reverse reverb: oda, stutter: tekrar sayısı, harmony: ses sayısı
         int div = 0;
         double bpm = 0.0;
-        float rv = 0.f;             // stutter: reverb miktarı. reverse reverb: kuyruk (0..1). gang vocal: depth (0..1)
-        float b = 0.f;              // gang vocal: randomness (0..1)
+        float rv = 0.f;             // stutter: reverb miktarı. reverse reverb: kuyruk (0..1). harmony: width (0..1)
+        float b = 0.f;              // harmony: humanize (0..1)
         bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm && rv == o.rv && b == o.b; }
     };
     struct Prep { int id = -1; Key key; juce::int64 t0 = 0; juce::uint64 srcHash = 0; std::vector<float> d[2]; };
@@ -344,7 +344,7 @@ private:
     bool readSrc (Lane&, juce::int64 s, juce::int64 n, float* dst);   // ring'den mono kaynak (worker)
     std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
     std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
-    std::shared_ptr<const Prep> renderGang (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
+    std::shared_ptr<const Prep> renderHarmony (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
 };
