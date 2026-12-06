@@ -61,6 +61,7 @@ struct Biquad   // 2. derece alçak / yüksek geçiren (Butterworth)
 {
     float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f, z1 = 0.f, z2 = 0.f;
     void reset() { z1 = z2 = 0.f; }
+    void flat() { b0 = 1.f; b1 = b2 = a1 = a2 = 0.f; }
     void set (bool hp, double fc, double sr)
     {
         const double w = juce::MathConstants<double>::twoPi * fc / sr, c = std::cos (w), al = std::sin (w) / (2.0 * 0.7071), a0 = 1.0 + al;
@@ -75,28 +76,79 @@ struct Biquad   // 2. derece alçak / yüksek geçiren (Butterworth)
     float process (float x) { const float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
 };
 
-// Telefon: 4. derece 320 Hz yüksek geçiren, 1.4 kHz ahize "honk" tepesi, 4. derece 3.3 kHz alçak geçiren, karbon mikrofon tarzı asimetrik satürasyon,
-// 8 kHz örnekleme (dijital hat) ve son bir alçak geçiren. Kanal başına bir zincir.
+// Telefon efekti, 4 karakter (Effect::mode): 0 PHONE, 1 RADIO, 2 WALKIE-TALKIE, 3 AMPLIFIER. Kanal başına bir zincir:
+// 2x yüksek geçiren, 2 tepe EQ, 2x alçak geçiren, asimetrik satürasyon (tanh), isteğe bağlı örnek tut-bırak (dijital hat) / bit azaltma / tıslama, son alçak geçiren.
+//   PHONE: 320 Hz - 3.3 kHz, 1.4 kHz ahize tepesi, karbon mikrofon satürasyonu, 8 kHz hat
+//   RADIO: AM radyo, 220 Hz - 4.8 kHz, 2.2 kHz tepe, yumuşak satürasyon, hafif tıslama
+//   WALKIE: 450 Hz - 2.8 kHz, sert kırpma, 6 kHz hat + 6 bit, belirgin tıslama
+//   AMP: kabin benzetimi, 110 Hz - 5.2 kHz, 110 Hz gövde + 3.2 kHz presence, ağır overdrive
 struct PhoneChain
 {
-    Biquad hp1, hp2, pk, lp1, lp2, post;
-    float hold = 0.f, hph = 0.f, step = 1.f;
-    void prepare (double sr)
+    Biquad hp1, hp2, pk, pk2, lp1, lp2, post;
+    float hold = 0.f, hph = 0.f, step = 1.f, drive = 2.6f, bias = 0.18f, tb = 0.f, make = 0.95f, levels = 0.f, noiseAmt = 0.f, nz = 0.f;
+    std::uint32_t seed = 2463534242u;
+    int mode = -1;
+    double sr = 44100.0;
+    void prepare (double s)
     {
-        hp1.set (true, 320.0, sr); hp2.set (true, 320.0, sr); pk.setPeak (1400.0, 0.9, 5.0, sr);
-        lp1.set (false, 3300.0, sr); lp2.set (false, 3300.0, sr); post.set (false, 3600.0, sr);
-        step = (float) juce::jmin (1.0, 8000.0 / sr);
+        sr = s; mode = -1;
+        seed = 2463534242u ^ (std::uint32_t) (reinterpret_cast<std::uintptr_t> (this) >> 4);
+        if (seed == 0) seed = 1u;
+        setMode (0);
     }
-    void reset() { hp1.reset(); hp2.reset(); pk.reset(); lp1.reset(); lp2.reset(); post.reset(); hold = hph = 0.f; }
+    void setMode (int m)
+    {
+        m = juce::jlimit (0, 3, m);
+        if (m == mode) return;
+        mode = m;
+        pk2.flat();
+        levels = 0.f; noiseAmt = 0.f; step = 1.f;
+        switch (m)
+        {
+            case 1:   // radio
+                hp1.set (true, 220.0, sr); hp2.set (true, 220.0, sr); pk.setPeak (2200.0, 0.8, 4.0, sr);
+                lp1.set (false, 4800.0, sr); lp2.set (false, 4800.0, sr); post.set (false, 5200.0, sr);
+                drive = 1.6f; bias = 0.05f; make = 1.0f; noiseAmt = 0.006f;
+                break;
+            case 2:   // walkie-talkie
+                hp1.set (true, 450.0, sr); hp2.set (true, 450.0, sr); pk.setPeak (1800.0, 1.2, 6.0, sr);
+                lp1.set (false, 2800.0, sr); lp2.set (false, 2800.0, sr); post.set (false, 3000.0, sr);
+                drive = 7.0f; bias = 0.0f; make = 0.85f; noiseAmt = 0.012f; levels = 48.f;
+                step = (float) juce::jmin (1.0, 6000.0 / sr);
+                break;
+            case 3:   // amplifier
+                hp1.set (true, 110.0, sr); hp2.set (true, 110.0, sr); pk.setPeak (110.0, 1.2, 4.0, sr); pk2.setPeak (3200.0, 1.0, 4.0, sr);
+                lp1.set (false, 5200.0, sr); lp2.set (false, 5200.0, sr); post.set (false, 6500.0, sr);
+                drive = 5.0f; bias = 0.1f; make = 0.6f;
+                break;
+            default:  // phone
+                hp1.set (true, 320.0, sr); hp2.set (true, 320.0, sr); pk.setPeak (1400.0, 0.9, 5.0, sr);
+                lp1.set (false, 3300.0, sr); lp2.set (false, 3300.0, sr); post.set (false, 3600.0, sr);
+                drive = 2.6f; bias = 0.18f; make = 0.95f;
+                step = (float) juce::jmin (1.0, 8000.0 / sr);
+                break;
+        }
+        tb = std::tanh (bias);
+    }
+    void reset() { hp1.reset(); hp2.reset(); pk.reset(); pk2.reset(); lp1.reset(); lp2.reset(); post.reset(); hold = hph = nz = 0.f; }
     float process (float x)
     {
-        float y = lp2.process (lp1.process (pk.process (hp2.process (hp1.process (x)))));
-        constexpr float drive = 2.6f, bias = 0.18f;
-        static const float tb = std::tanh (bias);
-        y = std::tanh (drive * y + bias) - tb;   // bias: çift harmonik (mikrofon karakteri)
-        hph += step;
-        if (hph >= 1.f) { hph -= 1.f; hold = y; }               // 8 kHz tut-bırak
-        return post.process (hold) * 0.95f;
+        float y = lp2.process (lp1.process (pk2.process (pk.process (hp2.process (hp1.process (x))))));
+        y = std::tanh (drive * y + bias) - tb;   // bias: çift harmonik (mikrofon / lamba karakteri)
+        if (step < 1.f)
+        {
+            hph += step;
+            if (hph >= 1.f) { hph -= 1.f; hold = y; }   // tut-bırak
+            y = hold;
+        }
+        if (levels > 0.f) y = std::round (y * levels) / levels;
+        if (noiseAmt > 0.f)
+        {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            nz += 0.35f * (((float) (seed & 0xffff) * (1.f / 32768.f) - 1.f) - nz);
+            y += nz * noiseAmt;
+        }
+        return post.process (y) * make;
     }
 };
 
@@ -212,11 +264,12 @@ private:
     {
         int type = -1;
         juce::int64 s = 0, n = 0;   // kaynak başlangıcı / uzunluğu (örnek)
-        float a = 0.f;              // reverse reverb: oda, stutter: tekrar sayısı
+        float a = 0.f;              // reverse reverb: oda, stutter: tekrar sayısı, gang vocal: ses sayısı
         int div = 0;
         double bpm = 0.0;
-        float rv = 0.f;             // stutter: reverb miktarı
-        bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm && rv == o.rv; }
+        float rv = 0.f;             // stutter: reverb miktarı. reverse reverb: kuyruk (0..1). gang vocal: depth (0..1)
+        float b = 0.f;              // gang vocal: randomness (0..1)
+        bool operator== (const Key& o) const { return type == o.type && s == o.s && n == o.n && a == o.a && div == o.div && bpm == o.bpm && rv == o.rv && b == o.b; }
     };
     struct Prep { int id = -1; Key key; juce::int64 t0 = 0; juce::uint64 srcHash = 0; std::vector<float> d[2]; };
     using PrepSet = std::vector<std::shared_ptr<const Prep>>;
@@ -230,7 +283,7 @@ private:
     struct Grp { float g[2] = { 0.f, 0.f }; bool wr = false; };   // bir ana efektin o örnekteki ürettiği ses; alt efektler bunu değiştirir. wr: halka tamponuna yazılır (alt Delay / Tape Stop okur)
     struct Play { const Prep* p; float gain; Mod mod; int gi = -1; };   // gi: alt efekt grubu (ana efektin ürettiği ses), -1 = alt efekti yok
     struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false;
-                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; int gi = -1; bool sub = false; };   // sub: alt efekt, kuru ses yerine grubun sesini (Grp::g) işler   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
+                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; int gi = -1; bool sub = false; bool aMode = false; int pm = 0; };   // aMode: Telefon modunun otomasyonu var, pm: Telefon modu. sub: alt efekt, kuru ses yerine grubun sesini (Grp::g) işler   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -283,12 +336,15 @@ private:
 
     Key keyOf (const Effect&, double bpm) const;
     int stutterTail (const Key&) const;
+    juce::int64 prepBefore (const Key&) const;   // hazırlığın efekt başlangıcından önce çaldığı süre (örnek)
+    juce::int64 prepAfter (const Key&) const;    // başlangıçtan sonra çaldığı süre (örnek)
     void resetDsp();
     void work (juce::Thread&);
     void refreshPreps (Lane&);
     bool readSrc (Lane&, juce::int64 s, juce::int64 n, float* dst);   // ring'den mono kaynak (worker)
     std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
     std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
+    std::shared_ptr<const Prep> renderGang (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciProcessor)
 };

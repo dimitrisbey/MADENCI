@@ -123,7 +123,7 @@ public:
     juce::Colour accent { Pal::faint };
     int levelIdx = -1;               // k[] içinde Seviye'nin indeksi (efekte göre 0..2), yoksa -1
     juce::Label title;
-    Knob k[11];                      // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Reverb modu, 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma, 9 Stutter reverb, 10 Karanlık
+    Knob k[kNumKnobs];               // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Mod (reverb / telefon / gang), 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma, 9 Stutter reverb, 10 Karanlık, 11 Kuyruk, 12 Randomness, 13 Scale
     ChipBar notes, fanNotes;         // Stutter / Delay hızı, FAN hızı
     CloseBtn close;
     juce::Rectangle<int> sep;        // sağ grubu ayıran çizgi
@@ -142,7 +142,7 @@ public:
 
     int wantedW() const
     {
-        int nl = 0, nr = 0; for (int i = 0; i < 11; ++i) if (k[i].isVisible()) (isRight (i) ? nr : nl)++;
+        int nl = 0, nr = 0; for (int i = 0; i < kNumKnobs; ++i) if (k[i].isVisible()) (isRight (i) ? nr : nl)++;
         const int chips = notes.isVisible() || fanNotes.isVisible() ? 470 : 0;
         return juce::jmax (chips, 2 * kPad + (nl + nr) * 94 - 10 + (nl > 0 && nr > 0 ? 18 : 0), 250);
     }
@@ -203,7 +203,7 @@ public:
         auto kr = in.removeFromTop (112);
         std::vector<int> right, left;
         for (int i : { levelIdx, 4, 6 }) if (i >= 0 && k[i].isVisible()) right.push_back (i);
-        for (int i : { 0, 1, 2, 5, 7, 10, 9, 3, 8 }) if (i != levelIdx && k[i].isVisible()) left.push_back (i);
+        for (int i : { 0, 1, 2, 12, 5, 13, 11, 7, 10, 9, 3, 8 }) if (i != levelIdx && k[i].isVisible()) left.push_back (i);
         auto rr = kr.removeFromRight (right.empty() ? 0 : (int) right.size() * 94 - 10);
         sep = left.empty() || right.empty() ? juce::Rectangle<int>() : juce::Rectangle<int> (rr.getX() - 9, kr.getY() + 12, 1, kr.getHeight() - 24);
         for (int i : right) { k[i].setBounds (rr.removeFromLeft (84)); rr.removeFromLeft (10); }

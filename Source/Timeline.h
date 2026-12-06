@@ -1012,7 +1012,7 @@ private:
         std::shared_ptr<TrackState> t; Effect e;
         if (! getSelected (t, e)) return false;
         r.a = juce::jmax (0.0, e.start - leadSeconds (e, effBpm (t->hostBpm)) - 0.6);
-        r.b = e.start + juce::jmin (e.length, 1.0) + 0.8 + (e.type == Delay ? juce::jmin (4.0, delayReps (e, effBpm (t->hostBpm)) * stutterSlice (e.div, effBpm (t->hostBpm))) : 0.0);
+        r.b = e.start + (e.type == ReverseReverb || e.type == GangVocal ? e.length : juce::jmin (e.length, 1.0)) + 0.8 + (e.type == Delay ? juce::jmin (4.0, delayReps (e, effBpm (t->hostBpm)) * stutterSlice (e.div, effBpm (t->hostBpm))) : 0.0);
         return true;
     }
 
@@ -1476,7 +1476,7 @@ private:
         {
             const auto& e = (*fx)[i];
             const auto b = ir[i].toFloat();
-            const bool needs = e.type == ReverseReverb || e.type == Stutter;
+            const bool needs = isPrepType (e.type);
             const float al = (e.muted ? 0.55f : 1.f) * (! needs || tr->isReady (e.id) ? 1.f : 0.6f);
             g.setGradientFill (juce::ColourGradient ((e.muted ? juce::Colour (0xff7c7c82) : fxC1 (e.type)).withAlpha (al), b.getX(), b.getY(),
                                                      (e.muted ? juce::Colour (0xff4a4a4f) : fxC2 (e.type)).withAlpha (al), b.getRight(), b.getBottom(), false));
@@ -1522,7 +1522,7 @@ private:
             const auto c1 = e.muted ? m1 : fxC1 (e.type), c2 = e.muted ? m2 : fxC2 (e.type);
             const auto b = bubbleRect (e, r.getY(), r.getHeight(), rowOf[i], rowsOf[i]);
             const bool sel = isSel (e.id);
-            const bool needs = e.type == ReverseReverb || e.type == Stutter;
+            const bool needs = isPrepType (e.type);
             const bool ready = ! needs || tr->isReady (e.id);
             const float al = (ready ? 1.f : 0.55f) * (e.muted ? 0.8f : 1.f);
             const float rad = juce::jmin (14.f, b.getHeight() * 0.5f);

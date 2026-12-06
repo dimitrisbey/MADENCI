@@ -311,12 +311,15 @@ void MadenciEditor::bindCard (int ci)
     for (int i = 0; i < 3; ++i) bind (i, [i] (Effect& f, float v) { setParam (f, i, v); });
     bind (3, [] (Effect& f, float v) { f.fanDepth = v; });
     bind (4, [] (Effect& f, float v) { f.panPos = v * 0.01f; });
-    bind (5, [] (Effect& f, float v) { f.mode = juce::jlimit (0, 3, juce::roundToInt (v)); });
+    bind (5, [] (Effect& f, float v) { f.mode = juce::jlimit (0, f.type == GangVocal ? 1 : 3, juce::roundToInt (v)); });
     bind (6, [] (Effect& f, float v) { f.wet = juce::jlimit (0.f, 1.f, v * 0.01f); });
     bind (7, [] (Effect& f, float v) { f.pingPong = v > 0.5f; });
     bind (8, [] (Effect& f, float v) { f.fanSmooth = v; });
     bind (9, [] (Effect& f, float v) { f.reverb = juce::jlimit (0.f, 1.f, v * 0.01f); });
     bind (10, [] (Effect& f, float v) { f.dark = v > 0.5f; });
+    bind (11, [] (Effect& f, float v) { f.tail = juce::jlimit (0.f, 1.f, v * 0.01f); });
+    bind (12, [] (Effect& f, float v) { f.rnd = juce::jlimit (0.f, 1.f, v * 0.01f); });
+    bind (13, [] (Effect& f, float v) { f.scale = juce::jlimit (0, 24, juce::roundToInt (v)); });
     c.notes.onPick = [this, ci] (int d) { editCard (ci, [d] (Effect& f) { f.div = d; }); };
     c.fanNotes.onPick = [this, ci] (int d) { editCard (ci, [d] (Effect& f) { f.fanDiv = d; }); };
     c.k[4].fmt = [] (double v)
@@ -324,7 +327,7 @@ void MadenciEditor::bindCard (int ci)
         const int a = juce::roundToInt (std::abs (v));
         return a == 0 ? juce::String ("C") : juce::String (v < 0 ? "L " : "R ") + juce::String (a) + "%";
     };
-    c.k[5].fmt = [] (double v) { return juce::String (kRevModeNames[juce::jlimit (0, 3, juce::roundToInt (v))]); };
+    c.k[13].fmt = [] (double v) { return scaleName (juce::roundToInt (v)); };
     c.k[7].fmt = [] (double v) { return TR (v > 0.5 ? "AÇIK" : "KAPALI"); };
     c.k[10].fmt = c.k[7].fmt;
     c.k[7].toggle = c.k[10].toggle = true;
@@ -390,8 +393,22 @@ void MadenciEditor::refreshPanel()
         setup (c.k[3], kFanDepth, fanCol);
         c.k[4].setVisible (! fanCard);
         setup (c.k[4], panDef, c.accent);
-        c.k[5].setVisible (! fanCard && x.type == ReverseReverb);
-        setup (c.k[5], kRevMode, c.accent);
+        const bool gangCard = ! fanCard && x.type == GangVocal;
+        c.k[5].setVisible (! fanCard && (x.type == ReverseReverb || x.type == Phone || gangCard));
+        setup (c.k[5], gangCard ? kGangMode : kRevMode, c.accent);
+        c.k[5].toggle = gangCard;   // OMG / HARMONY: tık = değiştir
+        c.k[5].setScrollWheelEnabled (! gangCard);
+        c.k[5].fmt = [t = x.type] (double v)
+        {
+            const int i = juce::roundToInt (v);
+            return juce::String (t == GangVocal ? kGangModeNames[juce::jlimit (0, 1, i)] : t == Phone ? kPhoneModeNames[juce::jlimit (0, 3, i)] : kRevModeNames[juce::jlimit (0, 3, i)]);
+        };
+        c.k[11].setVisible (! fanCard && x.type == ReverseReverb);
+        setup (c.k[11], kTail, c.accent);
+        c.k[12].setVisible (gangCard);
+        setup (c.k[12], kRandom, c.accent);
+        c.k[13].setVisible (gangCard);
+        setup (c.k[13], kScale, c.accent);
         c.k[6].setVisible (! fanCard);
         setup (c.k[6], kDryWet, c.accent);
         c.k[7].setVisible (! fanCard && x.type == Delay);
@@ -423,12 +440,13 @@ static bool autoShown (const Effect& x, int ki, double start, double length, dou
     else modWindow (x, start, length, bpm, a, b);
     if (now < a || now > b) return false;
     double u = b > a ? (now - a) / (b - a) : 0.0;
-    if ((x.type == ReverseReverb && (ki == 0 || ki == 5)) || (x.type == Stutter && (ki == 0 || ki == 9)) || (x.type == TapeStop && ki < 2))
+    if ((x.type == ReverseReverb && (ki == 0 || ki == 5 || ki == 11)) || (x.type == Stutter && (ki == 0 || ki == 9)) || (x.type == TapeStop && ki < 2)
+        || (x.type == GangVocal && (ki == 0 || ki == 1 || ki == 5 || ki == 12 || ki == 13)))
         u = x.type == TapeStop && ki == 1 ? 1.0 : 0.0;
     if (ki == 4) out = juce::jlimit (-1.f, 1.f, curveAt (x.pan, u) + x.panPos) * 100.0;
     else if (ki == 6) out = wetGain (x.wc, x.wet, u) * 100.0;
     else if (ki < 3 && ki == fxInfo (x.type).n - 1) out = x.p[ki] * lvlGain (x.lvl, u);
-    else out = autoKnob (x, ki, u) * (ki == 9 ? 100.0 : 1.0);
+    else out = autoKnob (x, ki, u) * (ki == 9 || ki == 11 || ki == 12 ? 100.0 : 1.0);
     return true;
 }
 
@@ -455,6 +473,9 @@ void MadenciEditor::syncValues()
         set (8, x.fanSmooth);
         set (9, x.reverb * 100.f);
         set (10, x.dark ? 1.0 : 0.0);
+        set (11, x.tail * 100.f);
+        set (12, x.rnd * 100.f);
+        set (13, x.scale);
         if (c.notes.sel != x.div) { c.notes.sel = x.div; c.notes.repaint(); }
         if (c.fanNotes.sel != x.fanDiv) { c.fanNotes.sel = x.fanDiv; c.fanNotes.repaint(); }
 

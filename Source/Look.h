@@ -171,6 +171,14 @@ namespace Icon
         p.addRoundedRectangle (.68f, .16f, .24f, .28f, .07f);
         return p;
     }
+    inline juce::Path crowd()     // kalabalık: üç kafa
+    {
+        juce::Path p;
+        p.addEllipse (.37f, .14f, .26f, .26f); p.addRoundedRectangle (.28f, .44f, .44f, .40f, .14f);
+        p.addEllipse (.06f, .30f, .20f, .20f); p.addRoundedRectangle (.02f, .54f, .30f, .30f, .10f);
+        p.addEllipse (.74f, .30f, .20f, .20f); p.addRoundedRectangle (.68f, .54f, .30f, .30f, .10f);
+        return p;
+    }
     inline juce::Path pan()       // sol / sağ oklar
     {
         juce::Path p;
@@ -222,6 +230,11 @@ namespace Icon
         if (n.startsWith ("Pitch")) return pitch();
         if (n.startsWith (TR ("Başlangıç")) || n.startsWith (TR ("Bitiş"))) return clock();
         if (n.startsWith ("Derinlik")) return swell();
+        if (n.startsWith ("Kuyruk")) return swell();
+        if (n.startsWith ("Voices")) return layers();
+        if (n.startsWith ("Depth")) return room();
+        if (n.startsWith ("Random")) return repeat();
+        if (n.startsWith ("Scale")) return pitch();
         if (n.startsWith ("Reverb") || n.startsWith (TR ("Karanlık"))) return room();
         if (n.startsWith ("Pan")) return pan();
         return speaker();
@@ -235,7 +248,7 @@ namespace Icon
     }
 }
 
-namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : fan(); } }
+namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : t == GangVocal ? crowd() : fan(); } }
 
 struct IconButton : juce::Button
 {

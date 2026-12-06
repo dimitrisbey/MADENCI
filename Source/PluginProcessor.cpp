@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "History.h"
+#include "Gang.h"
 
 static constexpr int kMagic = 0x3243444d;   // "MDC2" (5 ms dilimli waveform + sayfa bayraklı kaynak ses)
 static constexpr int kPages = TrackState::kChunk >> TrackState::kPageBits;
@@ -183,7 +184,13 @@ MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) cons
     k.s = (juce::int64) std::llround (e.start * sr);
     k.n = (juce::int64) std::llround (srcSeconds (e, bpm) * sr);
     // Önceden render edilen değerler (Oda, Mod, Tekrar, Reverb) otomasyon eğrisinin başlangıcındaki değerle üretilir: render sırasında eğri izlenemez
-    if (e.type == ReverseReverb) { k.a = autoKnob (e, 0, 0.0); k.div = juce::jlimit (0, 3, juce::roundToInt (autoKnob (e, 5, 0.0))); }   // div: reverb modu
+    if (e.type == ReverseReverb) { k.a = autoKnob (e, 0, 0.0); k.div = juce::jlimit (0, 3, juce::roundToInt (autoKnob (e, 5, 0.0))); k.rv = juce::jlimit (0.f, 1.f, autoKnob (e, 11, 0.0)); }   // div: reverb modu, rv: kuyruk
+    else if (e.type == GangVocal)   // a: ses sayısı, div: mod + 2 * scale, rv: depth, b: randomness
+    {
+        k.a = (float) juce::jlimit (2, 32, juce::roundToInt (autoKnob (e, 0, 0.0)));
+        k.div = juce::jlimit (0, 1, juce::roundToInt (autoKnob (e, 5, 0.0))) + 2 * juce::jlimit (0, 24, juce::roundToInt (autoKnob (e, 13, 0.0)));
+        k.rv = juce::jlimit (0.f, 1.f, autoKnob (e, 1, 0.0) * 0.01f); k.b = juce::jlimit (0.f, 1.f, autoKnob (e, 12, 0.0));
+    }
     else { k.a = (float) stutterReps (e, bpm); k.div = e.div; k.bpm = bpm; k.rv = autoKnob (e, 9, 0.0); }
     return k;
 }
@@ -228,13 +235,13 @@ void MadenciProcessor::refreshPreps (Lane& L)
     bool changed = false;
     for (const auto& e : *effects)
     {
-        if (e.type != ReverseReverb && e.type != Stutter) continue;
+        if (! isPrepType (e.type)) continue;
         const auto k = keyOf (e, bpm);
         std::shared_ptr<const Prep> p;
         for (const auto& w : *cur) if (w->id == e.id) p = w;
         // Kaynak ring'de varsa (ileri bakış: host sesi kLookSec önden verir) efekt koyulduğu / değiştirildiği anda render edilir. Tarama yok.
         if ((p == nullptr || ! (p->key == k) || force) && k.n > 0)
-            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k, p) : renderStutter (L, e, k, p)) { if (n != p) changed = true; p = n; }
+            if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k, p) : e.type == GangVocal ? renderGang (L, e, k, p) : renderStutter (L, e, k, p)) { if (n != p) changed = true; p = n; }
         if (p != nullptr) next.push_back (p);
         st.setReady (e.id, p != nullptr && p->key == k);   // soluk = kaynak henüz hiç duyulmadı
     }
@@ -272,19 +279,18 @@ bool MadenciProcessor::readSrc (Lane& L, juce::int64 s, juce::int64 n, float* ds
 
 std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
-    const auto T = k.n;
-    const int total = (int) (T * 2);
+    const auto T = k.n, TT = prepBefore (k);   // T: kaynak bölge (bölgenin tamamı, istenildiği kadar uzun), TT: kuyruk = swell'in vokalden önceki süresi
+    const int total = (int) (T + TT);
     std::vector<float> src ((size_t) T);
     if (! readSrc (L, k.s, T, src.data())) return nullptr;
     const auto h = hashSrc (src);
     if (old != nullptr && old->key == k && old->srcHash == h) return old;   // aynı kaynak + aynı ayar = aynı swell
 
     auto sw = std::make_shared<Prep>();
-    sw->id = e.id; sw->key = k; sw->t0 = k.s - T; sw->srcHash = h;
+    sw->id = e.id; sw->key = k; sw->t0 = k.s - TT; sw->srcHash = h;
 
     std::vector<float> l ((size_t) total, 0.f);
     for (int i = 0; i < T; ++i) l[(size_t) i] = src[(size_t) (T - 1 - i)];
-    auto r = l;
 
     // Mod: 0 chamber (eski ses), 1 hall (uzun, açık), 2 room (kısa, loş), 3 plate (parlak, yoğun). Oda knob'u her modda boyutu ölçekler.
     float size = k.a, damp = 0.35f;
@@ -295,12 +301,23 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lan
         case 3: size = 0.3f + 0.5f * k.a;  damp = 0.08f; break;
         default: break;
     }
+    // KUYRUK: yankının sönüm süresi (T60) kuyruk süresine ayarlanır (Freeverb: geri besleme = oda * 0.28 + 0.7, döngü ~35 ms), Oda / Mod ince ayar yapar;
+    // kuyruk bölgesi ayrıca kosinüsle söndürülür, böylece kısa kuyruk gerçekten kısa kalır
+    const double tailSec = (double) TT / sr, fb = std::pow (10.0, -3.0 * 0.035 / juce::jmax (0.05, tailSec));
+    const float roomTail = juce::jlimit (0.f, 1.f, (float) ((fb - 0.7) / 0.28));
+    size = juce::jlimit (0.f, 1.f, roomTail * (0.85f + 0.15f * juce::jlimit (0.f, 1.f, size)));
+    auto r = l;
     juce::Reverb reverb;
     reverb.setSampleRate (sr);
     juce::Reverb::Parameters p;
-    p.roomSize = juce::jlimit (0.f, 1.f, size); p.damping = damp; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f; p.freezeMode = 0.0f;
+    p.roomSize = size; p.damping = damp; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f; p.freezeMode = 0.0f;
     reverb.setParameters (p);
     reverb.processStereo (l.data(), r.data(), total);
+    for (juce::int64 i = 0; i < TT; ++i)
+    {
+        const float c = std::cos (juce::MathConstants<float>::halfPi * (float) i / (float) TT), g = c * c;
+        l[(size_t) (T + i)] *= g; r[(size_t) (T + i)] *= g;
+    }
 
     const float fade = (float) (0.03 * sr);   // başta/sonda tıkırtıyı önler
     for (auto& v : sw->d) v.resize ((size_t) total);
@@ -316,7 +333,36 @@ std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lan
 // Stutter: bölgenin ilk 'dilim' kadarı (nota süresi, projenin BPM'inden) vokal girmeden ÖNCE art arda tekrarlanır;
 // son tekrar tam bölge başlangıcında biter ve gerçek vokal girer. Tekrarlar nota ızgarasına oturur (bölge dilimden kısaysa kalan sessizlik = ritmik boşluk).
 // Reverb'li stutter'ın vokalin üstüne taşan kuyruğu (örnek)
-int MadenciProcessor::stutterTail (const Key& k) const { return k.rv > 0.f ? (int) (1.5 * sr) : 0; }
+int MadenciProcessor::stutterTail (const Key& k) const { return k.type == Stutter && k.rv > 0.f ? (int) (1.5 * sr) : 0; }
+
+juce::int64 MadenciProcessor::prepBefore (const Key& k) const
+{
+    if (k.type == ReverseReverb) return juce::jmax<juce::int64> (1, (juce::int64) std::llround (revTailSec (k.rv) * sr));
+    if (k.type == Stutter) return (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;
+    return 0;
+}
+
+juce::int64 MadenciProcessor::prepAfter (const Key& k) const
+{
+    if (k.type == ReverseReverb) return k.n;
+    if (k.type == GangVocal) return k.n + (juce::int64) std::llround (kGangTail * sr);
+    return stutterTail (k);
+}
+
+// Gang Vocal: bölgenin kaynağı (mono) -> perde izi (YIN) -> her ses kendi karakteri / perdesi / gecikmesi / konumuyla -> stereo. Bkz. Gang.h
+std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderGang (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
+{
+    const auto n = k.n;
+    std::vector<float> src ((size_t) n);
+    if (n <= 0 || ! readSrc (L, k.s, n, src.data())) return nullptr;
+    const auto h = hashSrc (src);
+    if (old != nullptr && old->key == k && old->srcHash == h) return old;
+
+    auto p = std::make_shared<Prep>();
+    p->id = e.id; p->key = k; p->t0 = k.s; p->srcHash = h;
+    gang::render (src, sr, (int) k.a, k.div & 1, k.div >> 1, k.rv, k.b, (int) std::llround (kGangTail * sr), p->d[0], p->d[1]);
+    return p;
+}
 
 std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderStutter (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
 {
@@ -460,11 +506,10 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (! L.active) continue;
             for (const auto& e : *L.fx)
             {
-                if (e.muted || (e.type != ReverseReverb && e.type != Stutter)) continue;
+                if (e.muted || ! isPrepType (e.type)) continue;
                 const auto k = keyOf (e, bpm);
                 if (k.n <= 0) continue;
-                const auto span = k.type == ReverseReverb ? k.n : (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;
-                if (k.s - span >= pos + n + srI || k.s + k.n + stutterTail (k) <= pos) continue;   // yaklaşan (1 sn içinde) ya da çalan efektler
+                if (k.s - prepBefore (k) >= pos + n + srI || k.s + (k.type == Stutter ? k.n : 0) + prepAfter (k) <= pos) continue;   // yaklaşan (1 sn içinde) ya da çalan efektler
                 bool ok = false;
                 for (const auto& pp : *L.swCur) if (pp->id == e.id && pp->key == k) ok = true;
                 if (! ok && L.state->captured (k.s, k.n)) miss = true;
@@ -514,7 +559,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             const auto& e = fxv[fi];
             const bool sub = e.parent != 0;
             if (! sub) { cid = e.id; cgi = -1; }
-            if (e.type != ReverseReverb && e.type != Stutter)
+            if (! isPrepType (e.type))
             {
                 if (e.muted || L.live.size() >= L.live.capacity()) continue;
                 if (sub && (e.parent != cid || cgi < 0)) continue;
@@ -535,6 +580,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     L.live.push_back ({ &e, Mod::make (e, (double) a, (double) (b - a), bpm, sr), a, b, dd, sa, sn, rr });
                     L.live.back().gi = cgi; L.live.back().sub = sub;
                     if (e.type == Thick) { L.live.back().ratio = std::pow (2.f, e.p[0] / 12.f); L.live.back().aPitch = hasCurve (e, 0); }
+                    if (e.type == Phone) { L.live.back().pm = juce::jlimit (0, 3, e.mode); L.live.back().aMode = hasCurve (e, 5); }   // karakter: knob değeri / otomasyon
                     if (e.type == TapeStop) L.live.back().rel = autoKnob (e, 1, 1.0);   // geri açılma süresi: eğrinin bitiş değeri
                     L.live.back().pp = e.pingPong && mainCh > 1;   // mono kanalda ping pong anlamsız
                     if (e.type == Delay)
@@ -550,8 +596,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             const auto k = keyOf (e, bpm);
             const auto last = k.s + k.n - 1;
             if (k.n > 0 && last >= pos && last < pos + n) endsHere = true;   // kaynak şimdi çalındı -> blok sonunda yenile
-            const auto span = k.type == ReverseReverb ? k.n : (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;   // prep penceresi: [lo, hi)
-            const auto lo = k.s - span, hi = k.type == ReverseReverb ? k.s + k.n : k.s + stutterTail (k);
+            const auto lo = k.s - prepBefore (k), hi = k.s + prepAfter (k);   // prep penceresi: [lo, hi)
             if (! sub) { openGroup (fi); ca = lo; cb = hi; }
             if (lo >= opos + n || hi <= opos) continue;   // bu blokta çalmaz: aramaya / Mod::make'e gerek yok
             bool have = false;
@@ -560,7 +605,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 {
                     if (! e.muted && p->key == k && L.plays.size() < L.plays.capacity())
                     {
-                        L.plays.push_back ({ p.get(), e.p[1], Mod::make (e, (double) p->t0, (double) p->d[0].size(), bpm, sr) });
+                        L.plays.push_back ({ p.get(), e.p[fxInfo (e.type).n - 1], Mod::make (e, (double) p->t0, (double) p->d[0].size(), bpm, sr) });
                         if (! sub) L.plays.back().gi = cgi;
                         have = true;
                     }
@@ -724,12 +769,13 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     }
                 }
                 if (e.type == Fan) { s[0] *= e.p[0]; s[1] *= e.p[0]; }
-                else if (e.type == Phone)   // dar bant + ahize tepesi + satürasyon + 8 kHz hat (bkz. PhoneChain)
+                else if (e.type == Phone)   // Phone / Radio / Walkie-Talkie / Amplifier (bkz. PhoneChain)
                 {
                     auto* PH = v.sub ? L.sphn : L.phn; bool& pOn = v.sub ? L.sphoneOn : L.phoneOn;
                     (v.sub ? spAct : phAct) = true;
                     if (! pOn) { for (int c = 0; c < 2; ++c) PH[c].reset(); pOn = true; }
-                    for (int c = 0; c < 2; ++c) s[c] = PH[c].process (xin[c]) * e.p[0];
+                    const int pm = v.aMode ? juce::jlimit (0, 3, juce::roundToInt (autoKnob (e, 5, ((double) tin - v.mod.a) * v.mod.invLen))) : v.pm;
+                    for (int c = 0; c < 2; ++c) { PH[c].setMode (pm); s[c] = PH[c].process (xin[c]) * e.p[0]; }
                 }
                 v.mod.apply (tin, s);   // Fan tipinde s = kuru ses, FAN uygulanır
                 // Kuru sesin yerini alır; kenarlarda 2 ms yumuşak geçiş. Ek lane'lerde kuru ses çıkışta yok: sadece efekt eklenir.
@@ -810,6 +856,9 @@ static void writeEffect (juce::XmlElement* x, const Effect& e)
     x->setAttribute ("mode", e.mode);
     x->setAttribute ("fsm", (double) e.fanSmooth);
     x->setAttribute ("rv", (double) e.reverb);
+    x->setAttribute ("tail", (double) e.tail);
+    x->setAttribute ("rnd", (double) e.rnd);
+    x->setAttribute ("scl", e.scale);
     if (hasWet (e))
     {
         juce::StringArray wv;
@@ -869,7 +918,10 @@ static Effect readEffect (const juce::XmlElement& x, int ver)
     e.dark = x.getBoolAttribute ("dark", false);
     e.wet = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("wet", 1.0));
     e.pingPong = x.getBoolAttribute ("pp", false);
-    e.mode = juce::jlimit (0, 3, x.getIntAttribute ("mode", 0));
+    e.mode = juce::jlimit (0, type == GangVocal ? 1 : 3, x.getIntAttribute ("mode", 0));
+    e.tail = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("tail", 0.5));
+    e.rnd = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("rnd", 0.3));
+    e.scale = juce::jlimit (0, 24, x.getIntAttribute ("scl", 24));
     e.fanSmooth = juce::jlimit (0.f, 300.f, (float) x.getDoubleAttribute ("fsm", 2.0));
     e.reverb = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("rv", 0.0));
     const auto wv = juce::StringArray::fromTokens (x.getStringAttribute ("wcv"), false);

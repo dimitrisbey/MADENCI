@@ -11,6 +11,7 @@ inline bool sameFx (const Effect& a, const Effect& b)
         && a.div == b.div && a.muted == b.muted && a.fan == b.fan && a.fanDiv == b.fanDiv && a.fanDepth == b.fanDepth
         && a.panPos == b.panPos && a.dark == b.dark && a.fadeIn == b.fadeIn && a.fadeOut == b.fadeOut && a.fadeInC == b.fadeInC && a.fadeOutC == b.fadeOutC && a.wet == b.wet
         && a.pingPong == b.pingPong && a.mode == b.mode && a.fanSmooth == b.fanSmooth && a.reverb == b.reverb
+        && a.tail == b.tail && a.rnd == b.rnd && a.scale == b.scale
         && a.subs.size() == b.subs.size() && std::equal (a.subs.begin(), a.subs.end(), b.subs.begin(), [] (const Effect& x, const Effect& y) { return sameFx (x, y); }) && eq (a.lvl, b.lvl) && eq (a.pan, b.pan) && eq (a.wc, b.wc)
         && std::equal (&a.ac[0][0], &a.ac[0][0] + kNumKnobs * kPanN, &b.ac[0][0]);
 }
