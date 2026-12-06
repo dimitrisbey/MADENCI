@@ -11,7 +11,7 @@
 
 #define TR(s) juce::String::fromUTF8 (s)
 
-enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, Delay = 5, Phone = 6, Harmony = 7, NumFx = 8 };
+enum FxType { ReverseReverb = 0, Stutter = 1, Thick = 2, TapeStop = 3, Fan = 4, Delay = 5, Phone = 6, Harmony = 7, Wider = 8, Burn = 9, Vocoder = 10, NumFx = 11 };
 
 struct ParamDef { const char* name; float mn, mx, def, step; const char* unit = nullptr; };
 struct FxInfo   { const char* name; juce::uint32 colour; ParamDef p[3]; int n; double defLen, maxLen; };   // n: efektin kendi kontrol sayısı
@@ -31,7 +31,11 @@ inline const FxInfo& fxInfo (int t)
         // Telefon: Mod knob'u ile Phone / Radio / Walkie-Talkie / Amplifier karakterleri (Effect::mode)
         { "Telefon",        0xffffd60a, { { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 1, 1.0, 600.0 },
         // Harmony: Voices (1..8) / Width (%) / Seviye; Humanize ve Scale kendi knob'larında. Bölgenin kaynağından önceden render edilir (sadece armoni sesleri; lead kuru sesten gelir)
-        { "Harmony",        0xffff6b9d, { { "Voices", 1.f, 8.f, 3.f, 1.f }, { "Width", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 1.5, 12.0 }
+        { "Harmony",        0xffff6b9d, { { "Voices", 1.f, 8.f, 3.f, 1.f }, { "Width", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 1.5, 12.0 },
+        // Wider: stereo genişletme (mono kaynakta ilişkisizleştirme). Burn: yüksek sıcaklıklı satürasyon, Mod knob'u BURN / BEAST. Vocoder: vokal modülatör, dahili taşıyıcı; Mod = ROBOT / CHORD / CHOIR / NOISE, Scale = taşıyıcı anahtarı (AUTO = vokalin perdesini izler)
+        { "Wider",        0xff64d2ff, { { "Genişlik", 0.f, 100.f, 60.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 1.0, 600.0 },
+        { "Burn",         0xffff3b1d, { { "Sıcaklık", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 1.0, 600.0 },
+        { "Vocoder",      0xffc7f464, { { "Bant", 4.f, 32.f, 16.f, 1.f }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 2.0, 600.0 }
     };
     return info[juce::jlimit (0, (int) NumFx - 1, t)];
 }
@@ -69,7 +73,7 @@ struct Effect
     float wc[kPanN] = {};               // DRY/WET otomasyonu (0 = knob değeri, -1 = kuru, +1 = tam efekt), bkz. wetGain
     float ac[kNumKnobs][kPanN] = {};    // diğer kontrollerin otomasyonu (0 = knob değeri, -1 = alt sınır, +1 = üst sınır), bkz. curveOf / autoKnob
     bool pingPong = false;              // Delay: yankılar sırayla sol / sağdan gelir
-    int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate. Telefon: 0 phone, 1 radio, 2 walkie-talkie, 3 amplifier. Harmony: kullanılmaz
+    int mode = 0;                       // Burn: 0 burn, 1 beast. Vocoder: 0 robot, 1 chord, 2 choir, 3 noise. Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate. Telefon: 0 phone, 1 radio, 2 walkie-talkie, 3 amplifier. Harmony: kullanılmaz
     float tail = 0.5f;                  // Reverse Reverb: kuyruk (0..1), bkz. revTailSec
     float rnd = 0.3f;                   // Harmony: Humanize (zamanlama + perde dalgası)
     int scale = 24;                     // Harmony: 0..11 majör (C..B), 12..23 minör, 24 = otomatik (kaynaktan bulunur)
@@ -122,6 +126,8 @@ inline const ParamDef kRandom { "Humanize", 0.f, 100.f, 30.f, 1.f, "%" };
 inline const ParamDef kScale { "Scale", 0.f, 24.f, 24.f, 1.f };
 inline const char* const kRevModeNames[4] = { "CHAMBER", "HALL", "ROOM", "PLATE" };
 inline const char* const kPhoneModeNames[4] = { "PHONE", "RADIO", "WALKIE", "AMP" };
+inline const char* const kBurnModeNames[2] = { "BURN", "BEAST" };
+inline const char* const kVocoderModeNames[4] = { "ROBOT", "CHORD", "CHOIR", "NOISE" };
 inline juce::String scaleName (int v)
 {
     static const char* const n[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
@@ -190,7 +196,7 @@ inline KnobRange knobRange (const Effect& e, int ki)
     switch (ki)
     {
         case 3:  return { e.fanDepth, 0.f, 1.f };
-        case 5:  return { (float) e.mode, 0.f, e.type == Harmony ? 1.f : 3.f };
+        case 5:  return { (float) e.mode, 0.f, e.type == Harmony || e.type == Burn ? 1.f : 3.f };
         case 7:  return { e.pingPong ? 1.f : 0.f, 0.f, 1.f };
         case 8:  return { e.fanSmooth, 0.f, 300.f };
         case 9:  return { e.reverb, 0.f, 1.f };

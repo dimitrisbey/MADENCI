@@ -171,6 +171,34 @@ namespace Icon
         p.addRoundedRectangle (.68f, .16f, .24f, .28f, .07f);
         return p;
     }
+    inline juce::Path wider()     // iki yana açılan oklar + orta çizgi
+    {
+        juce::Path p;
+        p.addTriangle (.04f, .50f, .30f, .28f, .30f, .72f); p.addTriangle (.96f, .50f, .70f, .28f, .70f, .72f);
+        p.addRoundedRectangle (.44f, .20f, .12f, .60f, .05f);
+        juce::Path a; a.startNewSubPath (.34f, .50f); a.lineTo (.40f, .50f); juce::Path b; b.startNewSubPath (.60f, .50f); b.lineTo (.66f, .50f);
+        p.addPath (stroked (a, .08f)); p.addPath (stroked (b, .08f));
+        return p;
+    }
+    inline juce::Path flame()     // alev
+    {
+        juce::Path p;
+        p.startNewSubPath (.50f, .06f);
+        p.cubicTo (.62f, .26f, .84f, .38f, .80f, .64f);
+        p.cubicTo (.78f, .84f, .64f, .94f, .50f, .94f);
+        p.cubicTo (.34f, .94f, .20f, .82f, .20f, .64f);
+        p.cubicTo (.20f, .50f, .30f, .42f, .36f, .32f);
+        p.cubicTo (.40f, .42f, .44f, .44f, .46f, .44f);
+        p.cubicTo (.50f, .34f, .46f, .20f, .50f, .06f);
+        p.closeSubPath();
+        return p;
+    }
+    inline juce::Path bars()      // vocoder bantları: farklı yükseklikte çubuklar
+    {
+        juce::Path p; const float h[] = { .30f, .62f, .86f, .50f, .72f, .38f };
+        for (int i = 0; i < 6; ++i) p.addRoundedRectangle (.08f + .15f * (float) i, .5f - h[i] * .5f, .09f, h[i], .04f);
+        return p;
+    }
     inline juce::Path crowd()     // kalabalık: üç kafa
     {
         juce::Path p;
@@ -235,6 +263,9 @@ namespace Icon
         if (n.startsWith ("Depth")) return room();
         if (n.startsWith ("Random")) return repeat();
         if (n.startsWith ("Scale")) return pitch();
+        if (n.startsWith (TR ("Genişlik"))) return pan();
+        if (n.startsWith (TR ("Sıcaklık"))) return swell();
+        if (n.startsWith ("Bant")) return layers();
         if (n.startsWith ("Reverb") || n.startsWith (TR ("Karanlık"))) return room();
         if (n.startsWith ("Pan")) return pan();
         return speaker();
@@ -248,7 +279,7 @@ namespace Icon
     }
 }
 
-namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : t == Harmony ? crowd() : fan(); } }
+namespace Icon { inline juce::Path fx (int t) { return t == ReverseReverb ? swell() : t == Stutter ? repeat() : t == Thick ? layers() : t == TapeStop ? reel() : t == Delay ? delay() : t == Phone ? phone() : t == Harmony ? crowd() : t == Wider ? wider() : t == Burn ? flame() : t == Vocoder ? bars() : fan(); } }
 
 struct IconButton : juce::Button
 {

@@ -152,6 +152,8 @@ struct PhoneChain
     }
 };
 
+#include "FxExtra.h"
+
 // Efektin kendi sesine uygulanan FAN (kesik kesik tremolo), SEVİYE ve PAN otomasyonu. a / len: sesin başlangıcı / uzunluğu (örnek)
 struct Mod
 {
@@ -283,7 +285,7 @@ private:
     struct Grp { float g[2] = { 0.f, 0.f }; bool wr = false; };   // bir ana efektin o örnekteki ürettiği ses; alt efektler bunu değiştirir. wr: halka tamponuna yazılır (alt Delay / Tape Stop okur)
     struct Play { const Prep* p; float gain; Mod mod; int gi = -1; };   // gi: alt efekt grubu (ana efektin ürettiği ses), -1 = alt efekti yok
     struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false;
-                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; int gi = -1; bool sub = false; bool aMode = false; int pm = 0; };   // aMode: Telefon modunun otomasyonu var, pm: Telefon modu. sub: alt efekt, kuru ses yerine grubun sesini (Grp::g) işler   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
+                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; int gi = -1; bool sub = false; bool aMode = false; int pm = 0; bool aScale = false; int bands = 16; };   // aMode: Telefon modunun otomasyonu var, pm: Telefon modu. sub: alt efekt, kuru ses yerine grubun sesini (Grp::g) işler   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
@@ -303,6 +305,7 @@ private:
         PitchShifter sps[2]; PhoneChain sphn[2]; Biquad sdk1[2], sdk2[2];   // alt efektlerin kendi durumu: ana efektinkilerle çakışmasın
         int sthickId = -1;
         bool sphoneOn = false, sdarkOn = false;
+        struct XFx { WideChain wid; BurnChain brn[2]; Vocoder voc; bool on[3] = { false, false, false }; } xfx[2];   // Wider / Burn / Vocoder durumu: 0 ana efekt, 1 alt efekt
         Biquad dk1[2], dk2[2];   // Delay karanlık ses (2x alçak geçiren)
         bool phoneOn = false, darkOn = false;
         juce::SpinLock swLock;

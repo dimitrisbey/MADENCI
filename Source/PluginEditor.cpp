@@ -394,18 +394,19 @@ void MadenciEditor::refreshPanel()
         c.k[4].setVisible (! fanCard);
         setup (c.k[4], panDef, c.accent);
         const bool harmCard = ! fanCard && x.type == Harmony;
-        c.k[5].setVisible (! fanCard && (x.type == ReverseReverb || x.type == Phone));
+        c.k[5].setVisible (! fanCard && (x.type == ReverseReverb || x.type == Phone || x.type == Burn || x.type == Vocoder));
         setup (c.k[5], kRevMode, c.accent);
+        if (x.type == Burn) c.k[5].setRange (0.0, 1.0, 1.0);
         c.k[5].fmt = [t = x.type] (double v)
         {
             const int i = juce::roundToInt (v);
-            return juce::String (t == Phone ? kPhoneModeNames[juce::jlimit (0, 3, i)] : kRevModeNames[juce::jlimit (0, 3, i)]);
+            return juce::String (t == Phone ? kPhoneModeNames[juce::jlimit (0, 3, i)] : t == Burn ? kBurnModeNames[juce::jlimit (0, 1, i)] : t == Vocoder ? kVocoderModeNames[juce::jlimit (0, 3, i)] : kRevModeNames[juce::jlimit (0, 3, i)]);
         };
         c.k[11].setVisible (! fanCard && x.type == ReverseReverb);
         setup (c.k[11], kTail, c.accent);
         c.k[12].setVisible (harmCard);
         setup (c.k[12], kRandom, c.accent);
-        c.k[13].setVisible (harmCard);
+        c.k[13].setVisible (harmCard || (! fanCard && x.type == Vocoder));
         setup (c.k[13], kScale, c.accent);
         c.k[6].setVisible (! fanCard);
         setup (c.k[6], kDryWet, c.accent);
@@ -439,7 +440,7 @@ static bool autoShown (const Effect& x, int ki, double start, double length, dou
     if (now < a || now > b) return false;
     double u = b > a ? (now - a) / (b - a) : 0.0;
     if ((x.type == ReverseReverb && (ki == 0 || ki == 5 || ki == 11)) || (x.type == Stutter && (ki == 0 || ki == 9)) || (x.type == TapeStop && ki < 2)
-        || (x.type == Harmony && (ki == 0 || ki == 1 || ki == 12 || ki == 13)))
+        || (x.type == Harmony && (ki == 0 || ki == 1 || ki == 12 || ki == 13)) || (x.type == Vocoder && ki == 0))
         u = x.type == TapeStop && ki == 1 ? 1.0 : 0.0;
     if (ki == 4) out = juce::jlimit (-1.f, 1.f, curveAt (x.pan, u) + x.panPos) * 100.0;
     else if (ki == 6) out = wetGain (x.wc, x.wet, u) * 100.0;
