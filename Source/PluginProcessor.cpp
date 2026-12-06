@@ -429,6 +429,34 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     const double bpm = effBpm (lanes[0]->state->hostBpm.load());
     const bool calib = lanes[0]->state->calib.load();
 
+    // EXPORT / offline render (gerçek zamandan hızlı): worker yetişemez, hazırlık geç gelir ve efekt kesik çalar.
+    // Bu modda eksik hazırlık, kaynak önbellekteyse bloktan ÖNCE burada senkron üretilir (gerçek zamanda asla çalışmaz).
+    if (isNonRealtime())
+    {
+        bool miss = false;
+        for (auto& Lp : lanes)
+        {
+            auto& L = *Lp;
+            if (! L.active) continue;
+            for (const auto& e : *L.fx)
+            {
+                if (e.muted || (e.type != ReverseReverb && e.type != Stutter)) continue;
+                const auto k = keyOf (e, bpm);
+                if (k.n <= 0) continue;
+                const auto span = k.type == ReverseReverb ? k.n : (juce::int64) std::llround (stutterSlice (k.div, k.bpm) * sr) * (juce::int64) k.a;
+                if (k.s - span >= pos + n + srI || k.s + k.n + stutterTail (k) <= pos) continue;   // yaklaşan (1 sn içinde) ya da çalan efektler
+                bool ok = false;
+                for (const auto& pp : *L.swCur) if (pp->id == e.id && pp->key == k) ok = true;
+                if (! ok && L.state->captured (k.s, k.n)) miss = true;
+            }
+        }
+        if (miss)
+        {
+            refreshNow();
+            for (auto& Lp : lanes) { const juce::SpinLock::ScopedLockType l (Lp->swLock); Lp->swCur = Lp->swPub; }
+        }
+    }
+
     const float edgeN = (float) juce::jmax (1.0, 0.002 * sr), thickWin = (float) (0.05 * sr);
     float* o0 = buffer.getWritePointer (0);
     float* o1 = mainCh > 1 ? buffer.getWritePointer (1) : nullptr;
