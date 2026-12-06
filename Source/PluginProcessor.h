@@ -112,6 +112,8 @@ struct Mod
     float pgl = 1.f, pgr = 1.f;
     float wetBase = 1.f, fanComp = 1.f;   // DRY/WET, FAN otomatik kazancı
     bool wetCurve = false;
+    bool autoDepth = false, autoSmooth = false;   // FAN derinliği / yumuşatma otomasyonlu: örnek başına hesaplanır
+    double sr = 44100.0;
 
     static Mod make (const Effect& e, double a, double len, double bpm, double sr)
     {
@@ -124,6 +126,7 @@ struct Mod
         if (m.pan && ! m.panCurve) panGains (e.pan, 0.0, e.panPos, m.pgl, m.pgr);
         m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
         m.edge = juce::jlimit (1e-6, 0.5, juce::jmax (0.001, (double) e.fanSmooth * 0.001) * sr / m.cyc);   // Yumuşat (ms), en az 1 ms (tıkırtı olmasın), en çok yarım döngü
+        m.sr = sr; m.autoDepth = e.fan && hasCurve (e, 3); m.autoSmooth = e.fan && hasCurve (e, 8);
         m.wetBase = e.wet; m.wetCurve = hasWet (e);
         m.fanComp = e.fan ? fanAutoGain (e.fanDepth, m.edge) : 1.f;
         m.invCyc = 1.0 / m.cyc; m.invEdge = 1.0 / juce::jmax (1e-9, m.edge);
@@ -136,15 +139,25 @@ struct Mod
         {
             const double x = (double) t - a;
             float g = 1.f;
-            if (fiN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, x * invFi);
-            if (foN > 0.0) g *= (float) juce::jlimit (0.0, 1.0, (len - x) * invFo);
+            if (fiN > 0.0) g *= fadeShape ((float) juce::jlimit (0.0, 1.0, x * invFi), e->fadeInC);
+            if (foN > 0.0) g *= fadeShape ((float) juce::jlimit (0.0, 1.0, (len - x) * invFo), e->fadeOutC);
             s[0] *= g; s[1] *= g;
         }
         if (fan)
         {
             const double c = ((double) t - a) * invCyc, ph = c - (c >= 0.0 ? (double) (juce::int64) c : std::floor (c));   // ph = fanGain ile aynı
-            const float open = ph < 0.5 ? (float) juce::jmin (1.0, ph * invEdge) : (float) juce::jmax (0.0, 1.0 - (ph - 0.5) * invEdge);   // fanGain ile aynı
-            const float g = (1.f - e->fanDepth * (1.f - open)) * fanComp;   // otomatik kazanç: ortalama seviye korunur
+            float depth = e->fanDepth, comp = fanComp;
+            double ie = invEdge;
+            if (autoDepth || autoSmooth)   // otomasyon: derinlik / yumuşatma o anki değerle, otomatik kazanç yeniden hesaplanır
+            {
+                const double x = ((double) t - a) * invLen;
+                double ed = edge;
+                if (autoDepth) depth = juce::jlimit (0.f, 1.f, autoKnob (*e, 3, x));
+                if (autoSmooth) { ed = juce::jlimit (1e-6, 0.5, juce::jmax (0.001, (double) autoKnob (*e, 8, x) * 0.001) * sr / cyc); ie = 1.0 / ed; }
+                comp = fanAutoGain (depth, ed);
+            }
+            const float open = ph < 0.5 ? (float) juce::jmin (1.0, ph * ie) : (float) juce::jmax (0.0, 1.0 - (ph - 0.5) * ie);   // fanGain ile aynı
+            const float g = (1.f - depth * (1.f - open)) * comp;   // otomatik kazanç: ortalama seviye korunur
             s[0] *= g; s[1] *= g;
         }
         if (lvl) { const float g = lvlGain (e->lvl, ((double) t - a) * invLen); s[0] *= g; s[1] *= g; }
@@ -215,7 +228,8 @@ private:
         MadenciProcessor& owner;
     };
     struct Play { const Prep* p; float gain; Mod mod; };
-    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false; };   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
+    struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false;
+                  bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; };   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).

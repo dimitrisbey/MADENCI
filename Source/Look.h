@@ -190,6 +190,14 @@ namespace Icon
         p.closeSubPath();
         return p;
     }
+    inline juce::Path palette()   // boya paleti (delikli)
+    {
+        juce::Path p; p.setUsingNonZeroWinding (false);
+        p.addEllipse (.08f, .12f, .84f, .76f);
+        const float d[][2] = { { .28f, .40f }, { .44f, .26f }, { .62f, .28f }, { .72f, .46f }, { .62f, .66f } };
+        for (auto& c : d) p.addEllipse (c[0] - .06f, c[1] - .06f, .12f, .12f);
+        return p;
+    }
     inline juce::Path forParam (const juce::String& n)
     {
         if (n.startsWith ("Dry")) return drop();
@@ -375,6 +383,15 @@ struct Knob : juce::Slider, private juce::Timer
     std::function<juce::String (double)> fmt;   // özel değer yazısı (ör. Pan: L 40% / C / R 40%)
     std::function<void()> onRightClick;         // sağ tık (otomasyon)
     bool toggle = false;                        // açık / kapalı düğmesi (Ping Pong): tık = değiştir, sürükleme yok
+    bool hasAuto = false, autoLive = false;     // kontrolde otomasyon eğrisi var (köşede nokta) / çalarken eğri şu an etkin
+    double autoValue = 0.0;                     // etkinken otomasyonun o anki değeri: yay, ibre ve yazı bunu gösterir (knob'un kendi değeri = ayar, değişmez)
+
+    void setAuto (bool has, bool live, double v)
+    {
+        if (has == hasAuto && live == autoLive && (! live || v == autoValue)) return;
+        hasAuto = has; autoLive = live; autoValue = v;
+        repaint();
+    }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -419,7 +436,8 @@ struct Knob : juce::Slider, private juce::Timer
         const juce::Rectangle<float> k (b.getCentreX() - d * 0.5f, b.getY() + 2.f, d, d);
         const auto c = k.getCentre();
         const float R = d * 0.5f - 3.f, a0 = juce::MathConstants<float>::pi * 1.25f, a1 = juce::MathConstants<float>::pi * 2.75f;
-        const float prop = (float) valueToProportionOfLength (getValue()), ang = a0 + prop * (a1 - a0);
+        const double shown = autoLive ? autoValue : getValue();
+        const float prop = (float) valueToProportionOfLength (juce::jlimit (getMinimum(), getMaximum(), shown)), ang = a0 + prop * (a1 - a0);
         const bool hot = isMouseOverOrDragging();
 
         juce::Path track, val;
@@ -444,11 +462,16 @@ struct Knob : juce::Slider, private juce::Timer
         const float px = c.x + R * std::sin (ang), py = c.y - R * std::cos (ang);   // ibre noktası
         g.setColour (juce::Colours::white);
         g.fillEllipse (px - 3.f, py - 3.f, 6.f, 6.f);
+        if (hasAuto)   // otomasyon var: köşede nokta, eğri etkinken dolu beyaz
+        {
+            g.setColour (autoLive ? juce::Colours::white : col.withAlpha (0.8f));
+            g.fillEllipse (k.getRight() - 4.f, k.getY() + 2.f, 6.f, 6.f);
+        }
 
         auto txt = b.withTop (k.getBottom() + 1.f).toNearestInt();
         g.setColour (Pal::text);
         g.setFont (monoFont (12.f));
-        g.drawText (fmt ? fmt (getValue()) : juce::String (getValue(), decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
+        g.drawText (fmt ? fmt (shown) : juce::String (shown, decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
         g.setColour (Pal::dim);
         g.setFont (uiFont (11.5f));
         g.drawText (name, txt, juce::Justification::centredTop, false);

@@ -45,6 +45,7 @@ inline const NoteDef& noteDef (int i)
 }
 
 constexpr int kPanN = 64;   // PANBOIII: efekt sesinin başından sonuna 64 noktalı pan eğrisi (-1 sol .. +1 sağ)
+constexpr int kNumKnobs = 11;   // efekt kartındaki kontrol sayısı (PluginEditor FxCard::k): her birine otomasyon eğrisi yazılabilir, bkz. curveOf
 
 struct Effect
 {
@@ -60,9 +61,11 @@ struct Effect
     float lvl[kPanN] = {};              // seviye otomasyonu (hepsi 0 = değişiklik yok), bkz. lvlGain
     bool dark = false;                  // Delay: KARANLIK SES (yankılar alçak geçiren filtreden geçer)
     float pan[kPanN] = {};              // hepsi 0 = pan yok
-    double fadeIn = 0.0, fadeOut = 0.0; // saniye: efektin sesi başında / sonunda kuru sese doğrusal geçiş
+    double fadeIn = 0.0, fadeOut = 0.0; // saniye: efektin sesi başında / sonunda kuru sese geçiş
+    float fadeInC = 0.f, fadeOutC = 0.f; // fade eğrisi (-1 yavaş başlar .. 0 doğrusal .. +1 hemen duyulur), bkz. fadeShape
     float wet = 1.f;                    // DRY/WET (0 = sadece kuru, 1 = tam efekt)
     float wc[kPanN] = {};               // DRY/WET otomasyonu (0 = knob değeri, -1 = kuru, +1 = tam efekt), bkz. wetGain
+    float ac[kNumKnobs][kPanN] = {};    // diğer kontrollerin otomasyonu (0 = knob değeri, -1 = alt sınır, +1 = üst sınır), bkz. curveOf / autoKnob
     bool pingPong = false;              // Delay: yankılar sırayla sol / sağdan gelir
     int mode = 0;                       // Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate
     float fanSmooth = 2.f;              // FAN geçiş süresi (ms): açık <-> kapalı yumuşatma
@@ -90,6 +93,9 @@ inline std::vector<Effect> flattenFx (const std::vector<Effect>& v)
     }
     return out;
 }
+
+// Fade kazancı: x 0..1 (0 = sessiz uç, 1 = tam). c > 0 eğriyi yukarı bükerek ilk duyulan kısmı öne çeker
+inline float fadeShape (float x, float c) { return c == 0.f ? x : std::pow (x, std::pow (4.f, -c)); }
 
 inline bool hasPan (const Effect& e) { for (float v : e.pan) if (v != 0.f) return true; return false; }
 inline bool hasWet (const Effect& e) { for (float v : e.wc) if (v != 0.f) return true; return false; }
@@ -138,6 +144,51 @@ inline float wetGain (const float* c, float base, double x)
 }
 inline float lvlGain (const float* c, double x) { const float v = curveAt (c, x); return v < 0.f ? 1.f + v : 1.f + 0.5f * v; }
 
+// Kontrol (knob) indeksine göre otomasyon eğrisi. İndeks = FxCard::k: 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Reverb modu,
+// 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma, 9 Stutter reverb, 10 Karanlık. Pan / Seviye / Dry-Wet eski alanlarında durur (eski projeler bozulmasın), gerisi ac'de.
+inline const float* curveOf (const Effect& e, int ki)
+{
+    if (ki == 4) return e.pan;
+    if (ki == 6) return e.wc;
+    if (ki < 3 && ki == fxInfo (e.type).n - 1) return e.lvl;
+    return e.ac[ki];
+}
+inline float* curveOf (Effect& e, int ki) { return const_cast<float*> (curveOf (static_cast<const Effect&> (e), ki)); }
+inline bool hasCurve (const Effect& e, int ki) { const float* c = curveOf (e, ki); for (int i = 0; i < kPanN; ++i) if (c[i] != 0.f) return true; return false; }
+inline bool hasAc (const Effect& e) { for (const auto& c : e.ac) for (float v : c) if (v != 0.f) return true; return false; }
+
+// Otomasyonlu değer: eğri 0 = knob değeri, -1 = alt sınır, +1 = üst sınır
+inline float autoVal (const float* c, float base, float mn, float mx, double x)
+{
+    const float v = curveAt (c, x);
+    return v < 0.f ? base + (base - mn) * v : base + (mx - base) * v;
+}
+struct KnobRange { float base, mn, mx; };   // knob değeri ve sınırları (motor birimi: Reverb 0..1)
+inline KnobRange knobRange (const Effect& e, int ki)
+{
+    switch (ki)
+    {
+        case 3:  return { e.fanDepth, 0.f, 1.f };
+        case 5:  return { (float) e.mode, 0.f, 3.f };
+        case 7:  return { e.pingPong ? 1.f : 0.f, 0.f, 1.f };
+        case 8:  return { e.fanSmooth, 0.f, 300.f };
+        case 9:  return { e.reverb, 0.f, 1.f };
+        case 10: return { e.dark ? 1.f : 0.f, 0.f, 1.f };
+        default: { const int i = juce::jlimit (0, 2, ki); const auto& d = fxInfo (e.type).p[i]; return { e.p[i], d.mn, d.mx }; }
+    }
+}
+inline float autoKnob (const Effect& e, int ki, double x)   // x: 0..1 (otomasyon penceresi boyunca), Pan / Dry-Wet / Seviye hariç kontroller
+{
+    const auto r = knobRange (e, ki);
+    return autoVal (curveOf (e, ki), r.base, r.mn, r.mx, x);
+}
+inline float autoKnobMax (const Effect& e, int ki)   // eğrinin ulaştığı en yüksek değer
+{
+    const auto r = knobRange (e, ki);
+    const float v = *std::max_element (curveOf (e, ki), curveOf (e, ki) + kPanN);
+    return v > 0.f ? r.base + (r.mx - r.base) * v : r.base;
+}
+
 // Sabit güçlü pan, orta = 1.0. x: 0..1 (efekt sesi boyunca), off: Pan knob'unun sabit kayması
 inline void panGains (const float* pn, double x, float off, float& gl, float& gr)
 {
@@ -151,15 +202,19 @@ inline double effBpm (double host) { return host >= 20.0 ? host : 120.0; }   // 
 
 // Stutter: tek tekrarın süresi, tekrar sayısı (toplam ön süre 8 sn'yi geçmez)
 inline double stutterSlice (int div, double bpm) { return 60.0 / bpm * noteDef (div).beats; }
-inline int stutterReps (const Effect& e, double bpm)
+inline int stutterReps (const Effect& e, double bpm)   // tekrarlar vokalden ÖNCE çalınıp önceden render edilir: değer eğrinin başlangıcından okunur
 {
-    return juce::jlimit (1, juce::jmax (1, (int) (8.0 / stutterSlice (e.div, bpm))), juce::roundToInt (e.p[0]));
+    return juce::jlimit (1, juce::jmax (1, (int) (8.0 / stutterSlice (e.div, bpm))), juce::roundToInt (autoKnob (e, 0, 0.0)));
 }
 
 // Delay: yankı sayısı (son yankı en çok 7 sn geride: giriş geçmişi halka tamponu 8 sn)
-inline int delayReps (const Effect& e, double bpm)
+inline int delayRepsAt (const Effect& e, double bpm, double x)   // x: 0..1, otomasyonlu yankı sayısı
 {
-    return juce::jlimit (1, juce::jmax (1, (int) (7.0 / stutterSlice (e.div, bpm))), juce::roundToInt (e.p[0]));
+    return juce::jlimit (1, juce::jmax (1, (int) (7.0 / stutterSlice (e.div, bpm))), juce::roundToInt (autoKnob (e, 0, x)));
+}
+inline int delayReps (const Effect& e, double bpm)   // en çok yankı sayısı (otomasyon varsa eğrinin tepesi): aktif aralık / çizim bununla
+{
+    return juce::jlimit (1, juce::jmax (1, (int) (7.0 / stutterSlice (e.div, bpm))), juce::roundToInt (autoKnobMax (e, 0)));
 }
 
 // Efektin dayandığı kaynak ses aralığı (saniye cinsinden uzunluk): bu aralık duyulmuş (önbellekte) olmalı
@@ -177,6 +232,16 @@ inline double leadSeconds (const Effect& e, double bpm)
     return 0.0;
 }
 
+// Otomasyon eğrilerinin (Pan / Seviye / Dry-Wet / kontroller) yayıldığı aralık (saniye); motorun Mod::make çağrılarıyla aynı. start / length: ana efektinki (alt efektler onu kullanır)
+inline void modWindow (const Effect& e, double start, double length, double bpm, double& a, double& b)
+{
+    a = start; b = start + length;
+    if (e.type == ReverseReverb) { const double T = juce::jmin (length, 0.9); a = start - T; b = start + T; }
+    else if (e.type == Stutter) { a = start - leadSeconds (e, bpm); b = start + (autoKnob (e, 9, 0.0) > 0.f ? 1.5 : 0.0); }
+    else if (e.type == TapeStop) a = juce::jmin (b - 0.02, start + (double) autoKnob (e, 0, 0.0) * 0.001);
+    else if (e.type == Delay) { const double d = stutterSlice (e.div, bpm); a = start + d; b = start + length + d * delayReps (e, bpm); }
+}
+
 // Disk önbelleği (waveform + kaynak ses, proje yeniden açılınca geri yüklenir), son MIDI çıkışı ve ayarlar burada durur.
 inline juce::File cacheDir()
 {
@@ -188,11 +253,13 @@ struct Settings
 {
     std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı MMC ile kendiliğinden tara
     std::atomic<double> syncMs { 0.0 };     // imleç gecikmesi: ses cihazı + host tamponu kadar geriden gösterilir
+    std::atomic<int> colourMode { 0 };      // DAW track renkleri: 0 kapalı, 1 tam, 2 kısmi (sadece sol başlık)
     static Settings& get() { static Settings s; return s; }
     void save() const
     {
         cacheDir().createDirectory();
-        cacheDir().getChildFile ("settings.txt").replaceWithText ("auto=" + juce::String (autoPrime ? 1 : 0) + "\nsync=" + juce::String (syncMs.load()) + "\n");
+        cacheDir().getChildFile ("settings.txt").replaceWithText ("auto=" + juce::String (autoPrime ? 1 : 0) + "\nsync=" + juce::String (syncMs.load())
+                                                                  + "\ncolor=" + juce::String (colourMode.load()) + "\n");
     }
 private:
     Settings()
@@ -202,6 +269,7 @@ private:
             const auto k = l.upToFirstOccurrenceOf ("=", false, false), v = l.fromFirstOccurrenceOf ("=", false, false);
             if (k == "auto") autoPrime = v.getIntValue() != 0;
             if (k == "sync") syncMs = juce::jlimit (0.0, 1000.0, v.getDoubleValue());
+            if (k == "color") colourMode = juce::jlimit (0, 2, v.getIntValue());
         }
     }
 };
@@ -322,6 +390,7 @@ struct TrackState : std::enable_shared_from_this<TrackState>
     struct Ui { double viewStart = 0.0, pps = 80.0; int selId = -1; std::weak_ptr<TrackState> selTrack; } ui;
 
     juce::String name;
+    std::atomic<juce::uint32> hostColour { 0 };   // DAW'daki track rengi (ARGB); 0 = host bildirmedi
     std::atomic<int> order { 0 };           // listedeki sıra (küçük = üstte), proje durumunda saklanır
     std::weak_ptr<TrackState> parent;       // bus girişi (sidechain) lane'i ise: bağlı olduğu plugin instance'ının ana track'i
     std::atomic<bool> hidden { false };     // kullanılmayan bus girişi lane'i listede görünmez

@@ -10,25 +10,25 @@ inline void spaceHookAdd (MadenciEditor&) {}
 inline void spaceHookRemove (MadenciEditor&) {}
 #endif
 
-// Otomasyon: efekt sesinin başından sonuna 64 noktalı eğri (pan ya da seviye). Fareyle çiz, çift tık = sıfırla.
-// Pan: yukarı = sol, aşağı = sağ. Seviye: yukarı = yüksek, aşağı = sessiz, orta çizgi = ayarlı seviye.
+// Otomasyon: efekt sesinin başından sonuna 64 noktalı eğri, her kontrol için (ki = FxCard::k indeksi, bkz. curveOf). Fareyle çiz, çift tık = sıfırla.
+// Orta çizgi = kontrolün ayarlı değeri, yukarı = üst sınır, aşağı = alt sınır (Pan'da yukarı = sol).
 struct AutoEditor : juce::Component
 {
     std::shared_ptr<TrackState> st;
     int id;
-    int kind;   // 0 pan, 1 seviye, 2 dry/wet
+    int ki;     // kontrol indeksi
     int sub;    // -1 ana efekt, >= 0 alt efekt
     bool isPan;
     juce::Colour col;
+    juce::String title, topTxt, botTxt;
     float v[kPanN] = {};
     int last = -1;
 
-    static const float* src (const Effect& e, int kind) { return kind == 0 ? e.pan : kind == 1 ? e.lvl : e.wc; }
-    static float* dst (Effect& e, int kind) { return kind == 0 ? e.pan : kind == 1 ? e.lvl : e.wc; }
-
-    AutoEditor (std::shared_ptr<TrackState> s, const Effect& e, int k, int sb) : st (std::move (s)), id (e.id), kind (k), sub (sb), isPan (k == 0), col (fxInfo ((sb >= 0 ? e.subs[(size_t) sb] : e).type).colour)
+    AutoEditor (std::shared_ptr<TrackState> s, const Effect& e, int k, int sb, juce::String ttl, juce::String top, juce::String bot)
+        : st (std::move (s)), id (e.id), ki (k), sub (sb), isPan (k == 4), col (fxInfo ((sb >= 0 ? e.subs[(size_t) sb] : e).type).colour),
+          title (std::move (ttl)), topTxt (std::move (top)), botTxt (std::move (bot))
     {
-        std::copy (src (sb >= 0 ? e.subs[(size_t) sb] : e, k), src (sb >= 0 ? e.subs[(size_t) sb] : e, k) + kPanN, v);
+        std::copy (curveOf (sb >= 0 ? e.subs[(size_t) sb] : e, k), curveOf (sb >= 0 ? e.subs[(size_t) sb] : e, k) + kPanN, v);
         setSize (360, 200);
     }
 
@@ -41,7 +41,7 @@ struct AutoEditor : juce::Component
         const auto r = plot();
         g.setColour (Pal::text);
         g.setFont (uiFont (14.f, true).withExtraKerningFactor (0.12f));
-        g.drawText (isPan ? juce::String ("PAN") : kind == 2 ? juce::String ("DRY/WET") : TR ("SEVİYE"), 16, 8, 140, 22, juce::Justification::centredLeft, false);
+        g.drawText (title, 16, 8, 170, 22, juce::Justification::centredLeft, false);
         g.setColour (Pal::dim);
         g.setFont (uiFont (11.f));
         g.drawText (TR ("Çiz · çift tık = sıfırla"), getLocalBounds().withTrimmedRight (16).withHeight (30), juce::Justification::centredRight, false);
@@ -52,8 +52,8 @@ struct AutoEditor : juce::Component
         g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
         g.setColour (Pal::dim);
         g.setFont (uiFont (10.f, true));
-        g.drawText (isPan ? TR ("SOL") : kind == 2 ? juce::String ("WET") : TR ("YÜKSEK"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::topLeft, false);
-        g.drawText (isPan ? TR ("SAĞ") : kind == 2 ? juce::String ("DRY") : TR ("SESSİZ"), r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::bottomLeft, false);
+        g.drawText (topTxt, r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::topLeft, false);
+        g.drawText (botTxt, r.reduced (8.f, 4.f).toNearestInt(), juce::Justification::bottomLeft, false);
 
         juce::Path line, fill;
         for (int i = 0; i < kPanN; ++i)
@@ -94,7 +94,7 @@ struct AutoEditor : juce::Component
         editEffect (st, id, [this] (Effect& f)
         {
             if (sub >= (int) f.subs.size()) return;
-            std::copy (std::begin (v), std::end (v), dst (sub >= 0 ? f.subs[(size_t) sub] : f, kind));
+            std::copy (std::begin (v), std::end (v), curveOf (sub >= 0 ? f.subs[(size_t) sub] : f, ki));
         });
         repaint();
     }
@@ -116,7 +116,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     // transport
     prevBtn.icon = Icon::prev();  prevBtn.setTooltip (TR ("Başa dön (Home)"));
     playBtn.icon = Icon::play();  playBtn.setTooltip (TR ("Oynat / durdur (Boşluk)"));
-    loopBtn.icon = Icon::loop();  loopBtn.setTooltip (TR ("Seçili efekti döngüye al"));
+    loopBtn.icon = Icon::loop();  loopBtn.setTooltip (TR ("Seçili alanı (yoksa seçili efekti) döngüye al"));
     loopBtn.setClickingTogglesState (true);
     prevBtn.onClick = [this] { timeline.seekTo (0.0); };
     playBtn.onClick = [this] { timeline.togglePlay(); };
@@ -135,6 +135,23 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     timeLabel.setFont (monoFont (16.f));
     timeLabel.setJustificationType (juce::Justification::centredLeft);
     addAndMakeVisible (timeLabel);
+
+    colourBtn.setTooltip (TR ("Track renkleri (DAW'daki renkler). Sol tık: aç / kapat, sağ tık: Kapalı / Tam / Kısmi"));
+    colourBtn.on = Settings::get().colourMode.load() != 0;
+    colourBtn.onLeft = [this] { setColourMode (Settings::get().colourMode.load() != 0 ? 0 : lastColourOn); };
+    colourBtn.onRight = [this]
+    {
+        juce::PopupMenu m;
+        const int cur = Settings::get().colourMode.load();
+        m.addItem (1, TR ("Kapalı"), true, cur == 0);
+        m.addItem (2, TR ("Tam"), true, cur == 1);
+        m.addItem (3, TR ("Kısmi"), true, cur == 2);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&colourBtn), [self = juce::Component::SafePointer<MadenciEditor> (this)] (int r)
+        {
+            if (self != nullptr && r > 0) self->setColourMode (r - 1);
+        });
+    };
+    addAndMakeVisible (colourBtn);
 
     scanBtn.setButtonText (TR ("Tara"));
     scanBtn.setTooltip (TR ("Bilinen tüm aralığı + görünen aralığı vokal duyulmadan baştan tarar; değişen / silinen yerlerin waveform'u güncellenir"));
@@ -158,7 +175,7 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     seenRev = FxHistory::get().revision();
     refreshPanel();
     timerCallback();
-    startTimerHz (15);
+    startTimerHz (30);   // otomasyon çalarken knob'larda akıcı yürüsün
 
     setSize (1120, 680);
     setResizable (true, true);
@@ -193,17 +210,34 @@ bool MadenciEditor::stepHistory (bool redo)
     return true;
 }
 
+void MadenciEditor::setColourMode (int m)
+{
+    if (m > 0) lastColourOn = m;
+    Settings::get().colourMode = m;
+    Settings::get().save();
+    colourBtn.on = m != 0;
+    colourBtn.repaint();
+    timeline.repaint();
+}
+
 void MadenciEditor::showToast (const juce::String& m)
 {
     toastText = m;
     toastUntil = juce::Time::getMillisecondCounter() + 6000;
 }
 
-void MadenciEditor::openAuto (int kind, juce::Component& src, int sub)
+void MadenciEditor::openAuto (int ki, juce::Component& src, int sub)
 {
     std::shared_ptr<TrackState> t; Effect e;
-    if (timeline.getSelected (t, e) && sub < (int) e.subs.size())
-        juce::CallOutBox::launchAsynchronously (std::make_unique<AutoEditor> (t, e, kind, sub), src.getScreenBounds(), nullptr);
+    if (! timeline.getSelected (t, e) || sub >= (int) e.subs.size()) return;
+    const auto& x = sub >= 0 ? e.subs[(size_t) sub] : e;
+    auto& kn = static_cast<Knob&> (src);
+    auto val = [&kn] (double v) { return kn.fmt ? kn.fmt (v) : juce::String (v, kn.decimals) + kn.suffix; };
+    juce::String ttl = kn.name.toUpperCase(), top = val (kn.getMaximum()), bot = val (kn.getMinimum());
+    if (ki == 4) { ttl = "PAN"; top = TR ("SOL"); bot = TR ("SAĞ"); }
+    else if (ki == 6) { ttl = "DRY/WET"; top = "WET"; bot = "DRY"; }
+    else if (ki < 3 && ki == fxInfo (x.type).n - 1) { ttl = TR ("SEVİYE"); top = TR ("YÜKSEK"); bot = TR ("SESSİZ"); }
+    juce::CallOutBox::launchAsynchronously (std::make_unique<AutoEditor> (t, e, ki, sub, ttl, top, bot), src.getScreenBounds(), nullptr);
 }
 
 void MadenciEditor::editCard (int ci, const std::function<void (Effect&)>& fn)
@@ -314,19 +348,14 @@ void MadenciEditor::refreshPanel()
         c.accent = fanCard ? fanCol : juce::Colour (fi.colour);
         c.title.setText (fanCard ? juce::String ("FAN") : TR (fi.name) + (kind == -1 ? "   " + t->displayName() : juce::String()), juce::dontSendNotification);
         c.close.setVisible (kind != -1);
+        c.levelIdx = fanCard ? -1 : fi.n - 1;
         for (int i = 0; i < 3; ++i)
         {
             c.k[i].setVisible (! fanCard && i < fi.n);
             if (! fanCard && i < fi.n) setup (c.k[i], fi.p[i], c.accent);
         }
-        for (auto& kn : c.k) kn.onRightClick = nullptr;
-        if (! fanCard)
-        {
-            const int li = fi.n - 1;   // Seviye her efektin son kontrolü
-            c.k[li].onRightClick = [this, ci, li, kind] { openAuto (1, panel.cards[(size_t) ci]->k[li], kind); };
-            c.k[4].onRightClick = [this, ci, kind] { openAuto (0, panel.cards[(size_t) ci]->k[4], kind); };
-            c.k[6].onRightClick = [this, ci, kind] { openAuto (2, panel.cards[(size_t) ci]->k[6], kind); };
-        }
+        for (int ki = 0; ki < kNumKnobs; ++ki)   // her kontrole sağ tık = otomasyon
+            c.k[ki].onRightClick = [this, ci, ki, kind] { openAuto (ki, panel.cards[(size_t) ci]->k[ki], kind); };
         c.k[3].setVisible (showFan);
         setup (c.k[3], kFanDepth, fanCol);
         c.k[4].setVisible (! fanCard);
@@ -355,11 +384,30 @@ void MadenciEditor::refreshPanel()
     panel.slideIn();
 }
 
+// Çalarken knob'da gösterilecek otomasyon değeri: motorun kullandığıyla aynı pencere / eğri (bkz. modWindow). false: efekt şu an etkin değil.
+// Önceden render edilen / efekt başında okunan kontroller (Oda, Mod, Tekrar, Reverb, Tape Stop) sabit noktadan okunur, motor da öyle.
+static bool autoShown (const Effect& x, int ki, double start, double length, double bpm, double now, double& out)
+{
+    double a, b;
+    modWindow (x, start, length, bpm, a, b);
+    if (now < a || now > b) return false;
+    double u = b > a ? (now - a) / (b - a) : 0.0;
+    if ((x.type == ReverseReverb && (ki == 0 || ki == 5)) || (x.type == Stutter && (ki == 0 || ki == 9)) || (x.type == TapeStop && ki < 2))
+        u = x.type == TapeStop && ki == 1 ? 1.0 : 0.0;
+    if (ki == 4) out = juce::jlimit (-1.f, 1.f, curveAt (x.pan, u) + x.panPos) * 100.0;
+    else if (ki == 6) out = wetGain (x.wc, x.wet, u) * 100.0;
+    else if (ki < 3 && ki == fxInfo (x.type).n - 1) out = x.p[ki] * lvlGain (x.lvl, u);
+    else out = autoKnob (x, ki, u) * (ki == 9 ? 100.0 : 1.0);
+    return true;
+}
+
 // Dışarıdan değişen değerler (ör. timeline'da Tape Stop uzunluğunu sürüklemek) kartlarda da görünsün
 void MadenciEditor::syncValues()
 {
     std::shared_ptr<TrackState> t; Effect e;
     if (! timeline.getSelected (t, e)) return;
+    const bool playing = timeline.isPlayingNow();
+    const double now = timeline.shownTime(), bpm = effBpm (t->hostBpm);
     for (size_t ci = 0; ci < cardMap.size() && ci < panel.cards.size(); ++ci)
     {
         auto& c = *panel.cards[ci];
@@ -378,6 +426,14 @@ void MadenciEditor::syncValues()
         set (10, x.dark ? 1.0 : 0.0);
         if (c.notes.sel != x.div) { c.notes.sel = x.div; c.notes.repaint(); }
         if (c.fanNotes.sel != x.fanDiv) { c.fanNotes.sel = x.fanDiv; c.fanNotes.repaint(); }
+
+        // otomasyon: çalarken (duyulan konumda) eğrinin o anki değeri knob'da yürür; eğrisi olan knob'un köşesinde nokta
+        for (int ki = 0; ki < kNumKnobs; ++ki)
+        {
+            double v = 0.0;
+            const bool has = hasCurve (x, ki);
+            c.k[(size_t) ki].setAuto (has, has && playing && autoShown (x, ki, e.start, e.length, bpm, now, v), v);
+        }
     }
 }
 
@@ -442,8 +498,10 @@ void MadenciEditor::resized()
     timeLabel.setBounds (top.removeFromLeft (60));
 
     scanBtn.setBounds (top.removeFromRight (70));
+    top.removeFromRight (6);
+    colourBtn.setBounds (top.removeFromRight (34));
 
-    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 8), 34);
+    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 6 - 34 - 8), 34);
 
     timeline.setBounds (a);
     panel.setArea (a);

@@ -59,6 +59,34 @@ struct CloseBtn : juce::Component, juce::SettableTooltipClient
     void mouseUp (const juce::MouseEvent& e) override { if (e.mouseWasClicked() && contains (e.getPosition()) && onClick) onClick(); }
 };
 
+// Track renkleri düğmesi: sol tık = aç / kapat, sağ tık = Kapalı / Tam / Kısmi menüsü
+struct ColourBtn : juce::Component, juce::SettableTooltipClient
+{
+    juce::Path icon = Icon::palette();
+    bool on = false;
+    std::function<void()> onLeft, onRight;
+    ColourBtn() { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.f);
+        if (on || isMouseOver())
+        {
+            g.setColour (on ? Pal::accent.withAlpha (0.22f) : Pal::text.withAlpha (0.07f));
+            g.fillRoundedRectangle (r, 9.f);
+        }
+        g.setColour (on ? Pal::accent.brighter (0.45f) : Pal::text.withAlpha (isMouseOver() ? 1.f : 0.8f));
+        g.fillPath (icon, icon.getTransformToScaleToFit (r.reduced (r.getWidth() * 0.22f), true));
+    }
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { repaint(); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! contains (e.getPosition())) return;
+        if (e.mods.isPopupMenu()) { if (onRight) onRight(); }
+        else if (onLeft) onLeft();
+    }
+};
+
 // Kartlar arası geçiş çentiği (dir: -1 sol, +1 sağ)
 struct Notch : juce::Component
 {
@@ -91,10 +119,12 @@ class FxCard : public juce::Component
 public:
     static constexpr int kPad = 18;
     juce::Colour accent { Pal::faint };
+    int levelIdx = -1;               // k[] içinde Seviye'nin indeksi (efekte göre 0..2), yoksa -1
     juce::Label title;
     Knob k[11];                      // 0..2 efektin kendi kontrolleri (sonuncusu Seviye), 3 FAN derinliği, 4 Pan, 5 Reverb modu, 6 Dry/Wet, 7 Ping Pong, 8 FAN yumuşatma, 9 Stutter reverb, 10 Karanlık
     ChipBar notes, fanNotes;         // Stutter / Delay hızı, FAN hızı
     CloseBtn close;
+    juce::Rectangle<int> sep;        // sağ grubu ayıran çizgi
 
     FxCard()
     {
@@ -105,11 +135,14 @@ public:
         for (auto& kn : k) addChildComponent (kn);
     }
 
+    // Pan, Dry/Wet, Seviye kartın en sağında, diğer kontrollerden dikey çizgiyle ayrılır
+    bool isRight (int i) const { return i == levelIdx || i == 4 || i == 6; }
+
     int wantedW() const
     {
-        int n = 0; for (auto& kn : k) if (kn.isVisible()) ++n;
+        int nl = 0, nr = 0; for (int i = 0; i < 11; ++i) if (k[i].isVisible()) (isRight (i) ? nr : nl)++;
         const int chips = notes.isVisible() || fanNotes.isVisible() ? 470 : 0;
-        return juce::jmax (chips, 2 * kPad + n * 94 - 10, 250);
+        return juce::jmax (chips, 2 * kPad + (nl + nr) * 94 - 10 + (nl > 0 && nr > 0 ? 18 : 0), 250);
     }
     int wantedH() const { return 14 + 24 + 6 + 112 + (notes.isVisible() ? 36 : 0) + (fanNotes.isVisible() ? 36 : 0) + 14; }
 
@@ -123,6 +156,8 @@ public:
         g.drawRoundedRectangle (c.reduced (0.5f), 20.f, 1.f);
         g.setColour (accent);
         g.fillEllipse (c.getX() + 20.f, c.getY() + 26.f, 8.f, 8.f);
+        g.setColour (juce::Colours::white.withAlpha (0.12f));
+        g.fillRect (sep);
     }
 
     void resized() override
@@ -134,7 +169,13 @@ public:
         title.setBounds (row0);
         in.removeFromTop (6);
         auto kr = in.removeFromTop (112);
-        for (int i : { 0, 1, 2, 5, 7, 10, 9, 4, 6, 3, 8 }) if (k[i].isVisible()) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }   // Seviye'nin yanında Pan
+        std::vector<int> right, left;
+        for (int i : { levelIdx, 4, 6 }) if (i >= 0 && k[i].isVisible()) right.push_back (i);
+        for (int i : { 0, 1, 2, 5, 7, 10, 9, 3, 8 }) if (i != levelIdx && k[i].isVisible()) left.push_back (i);
+        auto rr = kr.removeFromRight (right.empty() ? 0 : (int) right.size() * 94 - 10);
+        sep = left.empty() || right.empty() ? juce::Rectangle<int>() : juce::Rectangle<int> (rr.getX() - 9, kr.getY() + 12, 1, kr.getHeight() - 24);
+        for (int i : right) { k[i].setBounds (rr.removeFromLeft (84)); rr.removeFromLeft (10); }
+        for (int i : left) { k[i].setBounds (kr.removeFromLeft (84)); kr.removeFromLeft (10); }
         if (notes.isVisible())    notes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
         if (fanNotes.isVisible()) fanNotes.setBounds (in.removeFromTop (36).withTrimmedTop (4));
     }
@@ -307,6 +348,8 @@ private:
     TimelineComponent timeline;
     FxPanel panel;
     juce::TextButton scanBtn { "Tara" };
+    ColourBtn colourBtn;
+    int lastColourOn = 1;       // sol tıkla açılınca dönülecek mod
     IconButton prevBtn, playBtn, loopBtn, undoBtn, redoBtn;
     juce::Label timeLabel, status;
     juce::Rectangle<int> barR;
@@ -324,7 +367,8 @@ private:
     void bindCard (int ci);
     void removeCard (int ci);
     void showToast (const juce::String&);
-    void openAuto (int kind, juce::Component& src, int sub);   // kind: 0 pan, 1 seviye, 2 dry/wet. sub: -1 ana efekt, >= 0 alt efekt
+    void setColourMode (int m);
+    void openAuto (int ki, juce::Component& src, int sub);   // ki: kontrol indeksi (FxCard::k). sub: -1 ana efekt, >= 0 alt efekt
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MadenciEditor)
 };

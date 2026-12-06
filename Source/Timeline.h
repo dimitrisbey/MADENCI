@@ -219,6 +219,7 @@ public:
         if (playArmed) { playArmed = false; return; }   // Play seek'i beklerken tekrar basıldı: iptal (ikinci Play değil)
         cancelJob(); aud = false;
         if (ownTrack->isPlaying()) { HostSeek::get().stop(); return; }
+        if (loopOn && hasRange && (shownTime() < selRange.a || shownTime() >= selRange.b)) rawSeek (selRange.a);   // loop alanının dışından başlarsa alanın başına git
         if (Settings::get().autoPrime)
         {
             auto q = missingRanges (nullptr, true);
@@ -452,6 +453,22 @@ public:
 
         drawRuler (g);
 
+        if (hasRange)   // cetvelin üst yarısından sürüklenerek seçilen alan: loop açıkken döngüye girer, çift tık siler
+        {
+            const float x1 = (float) timeToX (selRange.a), x2 = (float) timeToX (selRange.b);
+            const float cx1 = juce::jmax ((float) headerW, x1), cx2 = juce::jmin ((float) getWidth(), x2);
+            if (cx2 > cx1)
+            {
+                g.setColour (Pal::accent.withAlpha (0.10f));
+                g.fillRect (cx1, (float) rulerH, cx2 - cx1, (float) (getHeight() - rulerH));
+                g.setColour (Pal::accent.withAlpha (0.45f));
+                g.fillRect (cx1, 0.f, cx2 - cx1, (float) (rulerH / 2));
+                g.setColour (Pal::accent.withAlpha (0.9f));
+                if (x1 >= (float) headerW) g.fillRect (x1 - 0.5f, 0.f, 1.f, (float) getHeight());
+                if (x2 <= (float) getWidth()) g.fillRect (x2 - 0.5f, 0.f, 1.f, (float) getHeight());
+            }
+        }
+
         if (marquee)
         {
             const auto r = juce::Rectangle<float> (mqA.toFloat(), mqB.toFloat());
@@ -488,7 +505,7 @@ public:
         FxHistory::get().beginGesture();   // mouseUp'a kadar (Alt+kopya, taşıma, boyut, fade) tek Undo işlemi
         grabKeyboardFocus();
         auto h = hitTest (e.getPosition());
-        dragMode = 0; panning = false; scrubbing = false; emptyClick = false; marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
+        dragMode = 0; panning = false; scrubbing = false; rangeDrag = false; emptyClick = false; marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
         const bool addMod = e.mods.isShiftDown() || e.mods.isCtrlDown() || e.mods.isCommandDown();
 
         if (e.x < headerW && e.y >= rulerH)   // sol başlık: efekt ikonu (tık = git, sağ tık = menü) ya da track'i sürükleyip sırala
@@ -506,7 +523,8 @@ public:
         }
         if (e.y < rulerH && e.x >= headerW && ! e.mods.isPopupMenu())
         {
-            // cetvel: tık = atla; basılı sürükle = sağa/sola kaydır, yukarı/aşağı zoom (Studio One gibi)
+            // cetvelin üst yarısı: sürükle = alan seç (tık = atla). Alt yarısı: tık = atla; basılı sürükle = sağa/sola kaydır, aşağı/yukarı zoom (Studio One gibi)
+            if (e.y < rulerH / 2) { rangeDrag = true; rulerMoved = false; panX0 = e.x; rangeA0 = juce::jmax (0.0, xToTime (e.x)); return; }
             scrubbing = true; rulerMoved = false;
             panX0 = e.x; panY0 = e.y; panPps0 = pps; rulerAnchor = xToTime (e.x);
             return;
@@ -554,10 +572,10 @@ public:
                 }
             }
             dragTrack = h.track; dragId = h.id; dragMode = h.part;
-            dragT0 = xToTime (e.x);
+            dragT0 = xToTime (e.x); dragY0 = e.y; fadeCurving = false;
             auto fx = h.track->getEffects();
             for (const auto& f : *fx)
-                if (f.id == h.id) { origStart = f.start; origLen = f.length; }
+                if (f.id == h.id) { origStart = f.start; origLen = f.length; origFadeC = h.part == 5 ? f.fadeInC : f.fadeOutC; }
             for (auto& it : selectedItems())
                 for (const auto& f : *it.first->getEffects())
                     if (f.id == it.second) dragItems.push_back ({ it.first, it.second, f.start });
@@ -577,6 +595,11 @@ public:
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
+        if (hasRange && e.x >= headerW && xToTime (e.x) >= selRange.a && xToTime (e.x) <= selRange.b && (e.y < rulerH || hitTest (e.getPosition()).id < 0))
+        {
+            hasRange = false; repaint();   // seçili alanın üstünde çift tık: alanı sil
+            return;
+        }
         if (e.x < headerW && e.y >= rulerH)   // kanal adına çift tık: yeniden adlandır
         {
             if (headerHit (e.getPosition()).id >= 0) return;
@@ -595,17 +618,28 @@ public:
         }
         const auto h = hitTest (e.getPosition());
         if (h.id < 0) return;
+        if (h.part == 5 || h.part == 6) { modify (h.track, h.id, [p = h.part] (Effect& f) { (p == 5 ? f.fadeInC : f.fadeOutC) = 0.f; }); return; }   // fade tutamacına çift tık: eğriyi doğrusala döndür
         select (h.track, h.id);
         audition();
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (rangeDrag)
+        {
+            if (! rulerMoved && std::abs (e.x - panX0) < 4) return;
+            rulerMoved = true;
+            const double t = juce::jmax (0.0, xToTime (e.x));
+            selRange = { juce::jmin (rangeA0, t), juce::jmax (rangeA0, t) };
+            hasRange = selRange.b - selRange.a >= 0.05;
+            repaint();
+            return;
+        }
         if (scrubbing)
         {
             if (! rulerMoved && std::abs (e.x - panX0) < 4 && std::abs (e.y - panY0) < 4) return;
             rulerMoved = true;
-            pps = juce::jlimit (2.0, 1500.0, panPps0 * std::exp ((panY0 - e.y) * 0.01));   // yukarı = yakınlaş
+            pps = juce::jlimit (2.0, 1500.0, panPps0 * std::exp ((e.y - panY0) * 0.01));   // aşağı = yakınlaş
             viewStart = juce::jmax (0.0, rulerAnchor - (e.x - headerW) / pps);             // başlangıç noktası imlecin altında kalır
             repaint();
             return;
@@ -675,6 +709,8 @@ public:
         }
         const double xt = xToTime (e.x), dt = xt - dragT0, os = origStart, ol = origLen;
         const int mode = dragMode;
+        if (mode >= 5 && std::abs (e.y - dragY0) > 6) fadeCurving = true;   // fade tutamacı: yatay = süre, dikey (6 px ölü bölgeden sonra) = eğri; aşağı = daha erken duyulur
+        const float nc = fadeCurving ? juce::jlimit (-1.f, 1.f, origFadeC + (float) (e.y - dragY0) / 70.f) : origFadeC;
         if (mode == 1)   // yatay: seçili hepsi aynı miktarda kayar
         {
             for (auto& it : dragItems)
@@ -684,21 +720,22 @@ public:
             }
             return;
         }
-        modify (dragTrack, dragId, [mode, os, ol, dt, xt] (Effect& f)
+        modify (dragTrack, dragId, [mode, os, ol, dt, xt, nc] (Effect& f)
         {
             if (mode == 2) { const double ns = juce::jlimit (0.0, os + ol - 0.05, os + dt); f.start = ns; f.length = os + ol - ns; }
             else if (mode == 3) f.length = ol + dt;
-            else if (mode == 5) { f.fadeIn = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeOut), xt - f.start); if (f.fadeIn < 0.02) f.fadeIn = 0.0; }          // sol üst köşe: fade-in
-            else if (mode == 6) { f.fadeOut = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeIn), f.start + f.length - xt); if (f.fadeOut < 0.02) f.fadeOut = 0.0; }   // sağ üst köşe: fade-out
+            else if (mode == 5) { f.fadeIn = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeOut), xt - f.start); if (f.fadeIn < 0.02) f.fadeIn = 0.0; f.fadeInC = nc; }          // sol üst köşe: fade-in
+            else if (mode == 6) { f.fadeOut = juce::jlimit (0.0, juce::jmax (0.0, f.length - f.fadeIn), f.start + f.length - xt); if (f.fadeOut < 0.02) f.fadeOut = 0.0; f.fadeOutC = nc; }   // sağ üst köşe: fade-out
         });
     }
 
     void mouseUp (const juce::MouseEvent& e) override
     {
-        if (scrubbing) { if (! rulerMoved) seekTo (xToTime (e.x)); }
+        if (rangeDrag) { if (! rulerMoved) seekTo (xToTime (e.x)); }
+        else if (scrubbing) { if (! rulerMoved) seekTo (xToTime (e.x)); }
         else if (mqPending && ! marquee && emptyClick && ! e.mouseWasDraggedSinceMouseDown()) seekTo (xToTime (e.x));   // boş alana tık = atla
         else if (collapseOnUp && dragMode != 0 && ! e.mouseWasDraggedSinceMouseDown()) select (dragTrack, dragId);       // grup içinde sürüklemeden tık: tek seçim
-        dragMode = 0; panning = false; scrubbing = false; emptyClick = false; dragTrack = nullptr;
+        dragMode = 0; panning = false; scrubbing = false; rangeDrag = false; emptyClick = false; dragTrack = nullptr;
         marquee = false; mqPending = false; collapseOnUp = false; dragItems.clear();
         FxHistory::get().endGesture();
         repaint();
@@ -711,7 +748,7 @@ public:
         const bool head = e.x < headerW && e.y >= rulerH;
         setMouseCursor (h.part >= 2 ? juce::MouseCursor::LeftRightResizeCursor
                         : head ? (headerHit (e.getPosition()).id >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::UpDownResizeCursor)
-                        : ruler ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+                        : ruler ? (e.y < rulerH / 2 ? juce::MouseCursor::IBeamCursor : juce::MouseCursor::PointingHandCursor) : juce::MouseCursor::NormalCursor);
     }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
@@ -783,6 +820,11 @@ private:
     bool playArmed = false, spaceDown = false;   // playArmed: Play, host Locate'i uygulayana kadar bekliyor
     double lastHostT = 0.0;
     Job job;
+    Range selRange;                                  // cetvelden seçilen alan (loop açıkken döngü aralığı)
+    bool hasRange = false, rangeDrag = false, fadeCurving = false;
+    double rangeA0 = 0.0;
+    int dragY0 = 0;
+    float origFadeC = 0.f;
     struct Tried { juce::int64 stamp = 0; int n = 0; };
     std::map<int, Tried> tried;   // otomatik taramada aynı efekt durumu en çok 2 kez (oynatırken 3 kez) denenir
 
@@ -941,7 +983,9 @@ private:
         if (! loopOn && ! aud) return;
         if (! ownTrack->isPlaying()) { if (aud && now - audStart > 1500) aud = false; return; }
         Range r;
-        if (now < cool || ! auditionRange (r)) return;
+        if (now < cool) return;
+        if (loopOn && hasRange) r = selRange;   // seçili alan varsa loop o alanı döndürür
+        else if (! auditionRange (r)) return;
         const double pt = ownTrack->playTime.load();
         if (pt < r.b - 0.04 || pt > r.b + 1.0) return;
         cool = now + 500;
@@ -1303,18 +1347,32 @@ private:
         g.fillPath (p);
     }
 
+    bool trackColour (const std::shared_ptr<TrackState>& t, juce::Colour& out) const   // DAW track rengi (ayar kapalıysa / host bildirmediyse false)
+    {
+        if (Settings::get().colourMode.load() == 0) return false;
+        auto c = t->hostColour.load();
+        if (c == 0) if (auto p = t->parent.lock()) c = p->hostColour.load();
+        if (c == 0) return false;
+        out = juce::Colour (c).withAlpha (1.f);
+        return true;
+    }
+
     void drawLane (juce::Graphics& g, const std::shared_ptr<TrackState>& tr, juce::Rectangle<int> r, int index)
     {
         auto head = r.removeFromLeft (headerW);
         const bool own = tr == ownTrack || tr->parent.lock() == ownTrack;
 
-        g.setColour (dragMode == 4 && tr == dragTrack ? Pal::card : Pal::panel);   // sürüklenen kanal belirgin
+        juce::Colour tc;
+        const bool tint = trackColour (tr, tc), fullTint = tint && Settings::get().colourMode.load() == 1;   // 1 tam (başlık + içi), 2 kısmi (sadece başlık)
+        const auto ink = tint ? (tc.getPerceivedBrightness() > 0.6f ? juce::Colour (0xff111113) : juce::Colours::white) : Pal::text;
+        const bool dragged = dragMode == 4 && tr == dragTrack;   // sürüklenen kanal belirgin
+        g.setColour (tint ? (dragged ? tc.brighter (0.25f) : tc) : dragged ? Pal::card : Pal::panel);
         g.fillRect (head);
         g.setColour (Pal::line);
         g.drawVerticalLine (head.getRight() - 1, (float) head.getY(), (float) head.getBottom());
-        g.setColour (own ? Pal::wave : Pal::faint);
+        g.setColour (tint ? ink.withAlpha (0.85f) : own ? Pal::wave : Pal::faint);
         g.fillEllipse ((float) head.getX() + 14.f, (float) head.getY() + 16.f, 7.f, 7.f);
-        g.setColour (own ? Pal::text : Pal::dim);
+        g.setColour (tint ? ink : own ? Pal::text : Pal::dim);
         g.setFont (uiFont (13.f, true));
         g.drawText (tr->displayName(), head.getX() + 28, head.getY() + 10, head.getWidth() - 34, 19, juce::Justification::left, true);
 
@@ -1339,7 +1397,9 @@ private:
             }
         }
 
-        g.setColour (index % 2 ? Pal::lane.brighter (0.015f) : Pal::lane);
+        auto laneCol = index % 2 ? Pal::lane.brighter (0.015f) : Pal::lane;
+        if (fullTint) laneCol = laneCol.interpolatedWith (tc, 0.17f);
+        g.setColour (laneCol);
         g.fillRect (r);
         g.setColour (Pal::line);
         g.drawHorizontalLine (r.getBottom() - 1, 0.f, (float) getWidth());
@@ -1426,17 +1486,26 @@ private:
             {
                 juce::Graphics::ScopedSaveState fs (g);
                 g.reduceClipRegion (bp, {});
-                if (fw1 > 0.f)
+                auto fadeLine = [&] (bool in, float fw, float c)   // kazanç eğrisi: alt uç sessiz, üst uç tam
                 {
-                    juce::Path t; t.addTriangle (b.getX(), b.getY(), b.getX() + fw1, b.getY(), b.getX(), b.getBottom());
-                    g.setColour (juce::Colours::black.withAlpha (0.38f * al)); g.fillPath (t);
-                    g.setColour (juce::Colours::white.withAlpha (0.75f * al)); g.drawLine (b.getX(), b.getBottom(), b.getX() + fw1, b.getY(), 1.3f);
-                }
-                if (fw2 > 0.f)
+                    juce::Path ln;
+                    for (int k = 0; k <= 24; ++k)
+                    {
+                        const float u = (float) k / 24.f, x = in ? b.getX() + fw * u : b.getRight() - fw * u, y = b.getBottom() - b.getHeight() * fadeShape (u, c);
+                        if (k == 0) ln.startNewSubPath (x, y); else ln.lineTo (x, y);
+                    }
+                    return ln;
+                };
+                for (int side = 0; side < 2; ++side)
                 {
-                    juce::Path t; t.addTriangle (b.getRight() - fw2, b.getY(), b.getRight(), b.getY(), b.getRight(), b.getBottom());
-                    g.setColour (juce::Colours::black.withAlpha (0.38f * al)); g.fillPath (t);
-                    g.setColour (juce::Colours::white.withAlpha (0.75f * al)); g.drawLine (b.getRight() - fw2, b.getY(), b.getRight(), b.getBottom(), 1.3f);
+                    const float fw = side == 0 ? fw1 : fw2;
+                    if (fw <= 0.f) continue;
+                    auto ln = fadeLine (side == 0, fw, side == 0 ? e.fadeInC : e.fadeOutC);
+                    auto sh = ln;
+                    sh.lineTo (side == 0 ? b.getX() : b.getRight(), b.getY());
+                    sh.closeSubPath();
+                    g.setColour (juce::Colours::black.withAlpha (0.38f * al)); g.fillPath (sh);
+                    g.setColour (juce::Colours::white.withAlpha (0.75f * al)); g.strokePath (ln, juce::PathStrokeType (1.3f));
                 }
             }
             if (canFade && (sel || fw1 > 0.f || fw2 > 0.f))
@@ -1460,6 +1529,7 @@ private:
                 if (e.wet < 0.995f || hasWet (e)) label << "  WET";
                 if (hasPan (e) || e.panPos != 0.f) label << "  PAN";
                 if (hasLvl (e)) label << "  VOL";
+                if (hasAc (e)) label << "  AUTO";
                 g.setColour (juce::Colours::white.withAlpha (e.muted ? 0.65f : 0.96f));
                 g.setFont (uiFont (11.5f, true));
                 g.drawText (label, b.reduced (11.f, 0.f).withHeight (juce::jmin (24.f, b.getHeight())).toNearestInt(), juce::Justification::centredLeft, true);
