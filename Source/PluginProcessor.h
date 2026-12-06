@@ -189,7 +189,7 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 1.5; }   // reverb'li stutter kuyruğu; host (Plugin Nap) plugin'i hemen uyutmasın
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
@@ -265,6 +265,7 @@ private:
     bool hasExpected = false, hostNamed = false;
     std::atomic<bool> isMaster { false };   // master bus'a atıldı: yok sayılır
     int clickLeft = 0, clickLen = 1;
+    std::uint32_t napSeed = 2463534242u;
 
     juce::CriticalSection workLock;                         // sr / önbellek: worker ile prepareToPlay / setState arasında
     std::atomic<juce::uint32> lastPlayMs { 0 };

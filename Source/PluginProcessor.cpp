@@ -378,6 +378,21 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
     if (mainCh < 1 || buffer.getNumChannels() < 1) return;   // Ek giriş kanalları (bus lane'leri) buffer'da ana kanallardan sonra gelir: dokunma
 
+    // Plugin Nap'i (host uyutması) atlatma denemesi: çıkışa ~-120 dBFS (duyulmaz) sürekli sinyal. Uyuyan plugin swell'i çalamaz / kaynağı yakalayamaz.
+    // Giriş ile karar veren host'larda işe yaramaz: orada Nap'i host'tan kapatmak gerekir.
+    auto keepAwake = [&]
+    {
+        for (int c = 0; c < mainCh && c < 2; ++c)
+        {
+            float* d = buffer.getWritePointer (c);
+            for (int i = 0; i < n; ++i)
+            {
+                napSeed ^= napSeed << 13; napSeed ^= napSeed >> 17; napSeed ^= napSeed << 5;
+                d[i] += ((float) (napSeed & 0xffff) * (1.f / 32768.f) - 1.f) * 1e-6f;
+            }
+        }
+    };
+
     const auto nowMs = juce::Time::getMillisecondCounter();
     for (int i = 0; i <= kAux; ++i)
     {
@@ -412,6 +427,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (havePos)   // yalnızca atomic yazma: DAW'ın durmuşken değişen konumunu UI görsün (audio thread'de kilit / ayırma yok)
             for (auto& L : lanes) if (L->active) { L->state->playTime = (double) pos / sr; L->state->stopMs = nowMs; }
         hasExpected = false;
+        keepAwake();
         return;
     }
 
@@ -682,6 +698,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (needRender) worker.notify();
     }
 
+    keepAwake();
     if (silentNow()) for (int c = 0; c < mainCh; ++c) buffer.clear (c, 0, n);   // kaynak taraması: tarama sırasında vokal duyulmaz
 }
 
