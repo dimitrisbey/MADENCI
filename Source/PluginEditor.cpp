@@ -157,6 +157,14 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     };
     addAndMakeVisible (colourBtn);
 
+    gpuBtn.setTooltip (TR ("Çizim: GPU (OpenGL) / CPU. GPU başlatılamazsa otomatik CPU'ya döner"));
+    perfBtn.setTooltip (TR ("FPS ve çizim süresi sayacı (F3)"));
+    for (auto* b : { &gpuBtn, &perfBtn }) { b->setWantsKeyboardFocus (false); addAndMakeVisible (b); }
+    gpuBtn.onClick = [this] { Settings::get().gpu = ! gpuOn; Settings::get().save(); setGpu (Settings::get().gpu.load()); };
+    perfBtn.onClick = [this] { setPerf (! Settings::get().perf.load()); };
+    setPerf (Settings::get().perf.load());
+    styleToggle (gpuBtn, false);
+
     scanBtn.setButtonText (TR ("Tara"));
     scanBtn.setTooltip (TR ("Bilinen tüm aralığı + görünen aralığı vokal duyulmadan baştan tarar; değişen / silinen yerlerin waveform'u güncellenir"));
     scanBtn.getProperties().set ("primary", true);
@@ -184,17 +192,64 @@ MadenciEditor::MadenciEditor (MadenciProcessor& p)
     setSize (1120, 680);
     setResizable (true, true);
     setResizeLimits (980, 520, 7680, 4320);   // üst sınır tam ekran (8K'ya kadar) için geniş
+
+    // GPU: MADENCI_NO_GPU ortam değişkeni ya da ayar kapalıysa hiç denenmez
+    if (Settings::get().gpu.load() && juce::SystemStats::getEnvironmentVariable ("MADENCI_NO_GPU", {}).isEmpty())
+        setGpu (true);
+    else
+        styleToggle (gpuBtn, false);
+}
+
+void MadenciEditor::styleToggle (juce::TextButton& b, bool on)
+{
+    b.getProperties().set ("primary", on);
+    b.repaint();
+}
+
+void MadenciEditor::setGpu (bool on)
+{
+    if (on == gpuOn) return;
+    gpuOn = on;
+    if (on)
+    {
+        glWatch.ready = false;
+        gpuSince = juce::Time::getMillisecondCounter();
+        glCtx.setRenderer (&glWatch);
+        glCtx.setContinuousRepainting (false);   // yalnızca repaint gelince çizer: boşta GPU / CPU kullanımı yok
+        glCtx.setComponentPaintingEnabled (true);
+        glCtx.setMultisamplingEnabled (false);
+        glCtx.attachTo (*this);
+    }
+    else
+    {
+        glCtx.detach();
+        glCtx.setRenderer (nullptr);
+    }
+    timeline.setGpuMode (on);
+    styleToggle (gpuBtn, on);
+    repaint();
+}
+
+void MadenciEditor::setPerf (bool on)
+{
+    Settings::get().perf = on;
+    Settings::get().save();
+    timeline.setShowPerf (on);
+    styleToggle (perfBtn, on);
 }
 
 MadenciEditor::~MadenciEditor()
 {
     if (fullscreen) { fullscreen = false; applyNativeFullscreen(); }   // host penceresi çerçevesiyle geri verilsin
+    glCtx.detach();   // GL bağlamı, çocuk bileşenler yıkılmadan ve host penceresi kapanmadan önce kapanmalı
+    glCtx.setRenderer (nullptr);
     spaceHookRemove (*this); stopTimer(); setLookAndFeel (nullptr);
 }
 
 bool MadenciEditor::keyPressed (const juce::KeyPress& k)
 {
-    if (k == juce::KeyPress::spaceKey) return timeline.handleSpace();   // metin kutusu Boşluk'u zaten kendi tüketir, buraya gelmez
+    if (k == juce::KeyPress::spaceKey) return timeline.handleSpace();
+    if (k == juce::KeyPress::F3Key) { setPerf (! Settings::get().perf.load()); return true; }   // metin kutusu Boşluk'u zaten kendi tüketir, buraya gelmez
 
     // Ctrl+Z geri al, Ctrl+Y / Ctrl+Shift+Z ileri al (macOS'ta Cmd). Yapılacak bir şey yoksa tuş tüketilmez, DAW'ın kendi Undo'su çalışır.
     const auto m = k.getModifiers();
@@ -506,6 +561,15 @@ void MadenciEditor::timerCallback()
     if (pl != wasPlaying) { wasPlaying = pl; playBtn.icon = pl ? Icon::stop() : Icon::play(); playBtn.repaint(); }
 
     const auto now = juce::Time::getMillisecondCounter();
+    if (gpuOn)   // GL bağlamı kurulamadıysa (sürücü / host) kendiliğinden CPU çizimine dön
+    {
+        if (! isShowing() || glWatch.ready) gpuSince = now;
+        else if (now - gpuSince > 3000)
+        {
+            setGpu (false);
+            showToast (TR ("GPU çizimi başlatılamadı: CPU çizimine geçildi."));
+        }
+    }
     auto s = timeline.jobText();
     const bool busy = timeline.busy();
     if (s.isEmpty() && now < toastUntil) s = toastText;
@@ -553,8 +617,12 @@ void MadenciEditor::resized()
     fullBtn.setBounds (top.removeFromRight (34));
     top.removeFromRight (4);
     colourBtn.setBounds (top.removeFromRight (34));
+    top.removeFromRight (4);
+    perfBtn.setBounds (top.removeFromRight (42));
+    top.removeFromRight (4);
+    gpuBtn.setBounds (top.removeFromRight (42));
 
-    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 6 - 34 - 4 - 34 - 8), 34);
+    status.setBounds (460, 11, juce::jmax (0, getWidth() - 460 - 16 - 70 - 6 - 34 - 4 - 34 - 4 - 42 - 4 - 42 - 8), 34);
 
     timeline.setBounds (a);
     panel.setArea (timeline.getLocalBounds());

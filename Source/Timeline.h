@@ -6,6 +6,25 @@
 #include <map>
 #include <unordered_map>
 
+// Çizim sayacı: son 0.5 sn'deki çizim (paint) sayısı ve süresi
+struct PerfStats
+{
+    juce::uint32 winStart = 0;
+    int frames = 0;
+    double sumMs = 0.0, maxMs = 0.0, fps = 0.0, avgMs = 0.0, peakMs = 0.0;
+    void add (double ms) { ++frames; sumMs += ms; maxMs = juce::jmax (maxMs, ms); }
+    bool roll (juce::uint32 now)   // pencere dolduysa sonucu yayınlar (true)
+    {
+        const auto dt = now - winStart;
+        if (dt < 500) return false;
+        fps = frames * 1000.0 / (double) dt;
+        avgMs = frames > 0 ? sumMs / frames : 0.0;
+        peakMs = maxMs;
+        frames = 0; sumMs = maxMs = 0.0; winStart = now;
+        return true;
+    }
+};
+
 // Sağ tıkta çıkan animasyonlu baloncuk: kart modu (ikonlu daireler + hap butonlar) ya da çift mod (yalnızca daireler)
 struct Pop : juce::Component, private juce::Timer
 {
@@ -181,6 +200,7 @@ public:
     explicit TimelineComponent (std::shared_ptr<TrackState> own) : ownTrack (std::move (own))
     {
         setWantsKeyboardFocus (true);
+        setOpaque (true);   // paint() tüm alanı doldurur: altındaki editörün gereksiz yeniden çizilmesi kalkar
         if (selId >= 0) selIds.push_back (selId);
         addChildComponent (pop);
         renameBox.setFont (uiFont (13.f));
@@ -188,9 +208,13 @@ public:
         renameBox.onReturnKey = renameBox.onFocusLost = [this] { commitRename(); };
         renameBox.onEscapeKey = [this] { renaming = nullptr; renameBox.setVisible (false); };
         addChildComponent (renameBox);
-        startTimerHz (30);
+        startTimerHz (60);
     }
     ~TimelineComponent() override { cancelJob(); ownTrack->calib = false; stopTimer(); }
+
+    void setGpuMode (bool on) { gpuMode = on; repaint(); }
+    void setShowPerf (bool on) { showPerf = on; perf = {}; repaint(); }
+    bool getShowPerf() const { return showPerf; }
 
     std::function<void()> onSelectionChanged;
     std::function<void()> onNoSeekOutput;   // atlama / transport için MIDI çıkışı seçili değil
@@ -445,14 +469,21 @@ public:
     //==============================================================
     void paint (juce::Graphics& g) override
     {
+        const double paintT0 = juce::Time::getMillisecondCounterHiRes();
+        ++paintGen;
+        curScale = juce::jmax (1.f, g.getInternalContext().getPhysicalPixelScaleFactor());
+        const auto clip = g.getClipBounds();
         g.fillAll (Pal::bg);
         auto tracks = visibleTracks();
         const int lh = laneHeight ((int) tracks.size());
+        const bool fullPaint = clip.contains (getLocalBounds());
+        if (fullPaint) ++glassGen;
 
         for (size_t i = 0; i < tracks.size(); ++i)
             drawLane (g, tracks[i], juce::Rectangle<int> (0, rulerH + (int) i * lh, getWidth(), lh), (int) i);
 
-        drawRuler (g);
+        if (clip.getY() < rulerH) drawRuler (g);
+        if (fullPaint) sweepGlass();
 
         if (hasRange)   // cetvelin üst yarısından sürüklenerek seçilen alan: loop açıkken döngüye girer, çift tık siler
         {
@@ -498,6 +529,19 @@ public:
             g.setColour (playhead);
             g.fillRect (px - 0.5f, 0.f, 1.f, (float) getHeight());
             g.fillRoundedRectangle (px - 5.f, 1.f, 10.f, 12.f, 3.f);
+        }
+
+        perf.add (juce::Time::getMillisecondCounterHiRes() - paintT0);
+        if (showPerf && clip.intersects (perfRect()))
+        {
+            const auto r = perfRect().toFloat();
+            g.setColour (juce::Colours::black.withAlpha (0.62f));
+            g.fillRoundedRectangle (r, 6.f);
+            g.setColour (perf.fps >= 55.0 || perf.fps == 0.0 ? Pal::wave : Pal::warn);
+            static const juce::Font f = monoFont (11.f);
+            g.setFont (f);
+            g.drawText (juce::String (gpuMode ? "GPU " : "CPU ") + juce::String::formatted ("%3.0f fps | %.2f ms (pk %.1f)", perf.fps, perf.avgMs, perf.peakMs),
+                        r.reduced (8.f, 0.f), juce::Justification::centredLeft, false);
         }
     }
 
@@ -637,7 +681,7 @@ public:
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
-        if (phDrag) { phT = juce::jmax (0.0, xToTime (juce::jlimit (headerW, getWidth(), e.x))); repaint(); return; }
+        if (phDrag) { phT = juce::jmax (0.0, xToTime (juce::jlimit (headerW, getWidth(), e.x))); return; }   // dar şerit çizimini 60 Hz timer yapar
         if (rangeDrag)
         {
             if (! rulerMoved && std::abs (e.x - panX0) < 4) return;
@@ -808,6 +852,189 @@ private:
         repaint();
     }
     bool animating = false;
+
+    //==============================================================
+    // Render önbellekleri
+
+    // Waveform "tile": kTileBars çubuk (512 px), mutlak çubuk indeksine bağlı. Kaydırmada yeniden çizilmez, yalnızca ofsetle basılır;
+    // yalnızca içeriği (peak / animasyon / zoom) değişen tile yeniden üretilir. Bulanık (cam efekti altı) kopya tile başına BİR kez üretilir.
+    static constexpr int kTileBars = 128, kTilePx = kTileBars * 4, kTilePad = 8;
+    struct WaveTile
+    {
+        juce::Image src, sharp, blur;
+        juce::uint64 hash = 0;
+        juce::uint32 gen = 0;
+        float scale = 1.f;
+        bool valid = false, empty = true, hasBlur = false;
+    };
+    std::unordered_map<const TrackState*, std::unordered_map<int, WaveTile>> tiles;
+
+    // layoutRows sonucu: efekt listesi (değişmez anlık görüntü) değişene kadar yeniden hesaplanmaz
+    struct Layout { std::shared_ptr<const std::vector<Effect>> fx; std::vector<int> rowOf, rowsOf; };
+    std::unordered_map<const TrackState*, Layout> layouts;
+
+    // Cam efekt gövdesi (bulanık waveform + renk + parlama) hazır görüntü olarak
+    struct Glass { juce::Image comp; juce::uint64 key = 0; juce::uint32 gen = 0; };
+    std::unordered_map<int, Glass> glass;
+    size_t glassPx = 0;
+    juce::uint32 paintGen = 0, glassGen = 0, lastRevealMs = 0;
+    int evictTick = 0, sigTick = 0;
+    float curScale = 1.f;   // son çizimdeki fiziksel piksel ölçeği (Windows DPI): waveform tile'ları fiziksel çözünürlükte üretilir (vektör keskinliği korunur)
+    juce::uint64 lastSig = 0, peakSig = 0;
+    float lastPx = -1e9f;
+    bool lastCalib = false, gpuMode = false, showPerf = false;
+    PerfStats perf;
+    juce::Rectangle<int> perfRect() const { return { getWidth() - 266, rulerH + 8, 258, 22 }; }
+
+    static void mix (juce::uint64& h, juce::uint64 v) { h = (h ^ v) * 1099511628211ull; }
+    static juce::uint64 fbits (float f) { juce::uint32 u; std::memcpy (&u, &f, 4); return u; }
+    static juce::uint64 dbits (double d) { juce::uint64 u; std::memcpy (&u, &d, 8); return u; }
+
+    int maxTile() const { return (int) (TrackState::kBuckets * pps / (4.0 * TrackState::kPerSec)) / kTileBars + 1; }
+
+    std::vector<float>& revealOf (const TrackState& tr)
+    {
+        auto& rv = reveal[&tr];
+        if (rv.empty()) rv.assign ((size_t) (TrackState::kBuckets / 4 + 1), 0.f);
+        return rv;
+    }
+
+    const Layout& layoutFor (const TrackState* t, const std::shared_ptr<const std::vector<Effect>>& fx)
+    {
+        auto& L = layouts[t];
+        if (L.fx != fx) { L.fx = fx; layoutRows (*fx, L.rowOf, L.rowsOf); }
+        return L;
+    }
+
+    // görünen aralıktaki duyulmuş dilimler için belirme animasyonunu ilerletir (eskiden drawWave içinde, her çizimde)
+    void advanceReveal (const TrackState& tr, float step)
+    {
+        auto& rv = revealOf (tr);
+        const double t0 = juce::jmax (0.0, xToTime ((double) headerW)), t1 = xToTime ((double) getWidth());
+        const int gA = (int) (t0 * TrackState::kPerSec) / 4, gB = juce::jmin (TrackState::kBuckets / 4 - 1, (int) (t1 * TrackState::kPerSec) / 4);
+        for (int gi = gA; gi <= gB; ++gi)
+        {
+            float& s = rv[(size_t) gi];
+            if (s >= 1.f) continue;
+            bool heard = false;
+            for (int b = gi * 4; b < gi * 4 + 4; ++b) heard |= tr.peaks[(size_t) b].load (std::memory_order_relaxed) >= 0.f;
+            if (heard) { s = juce::jmin (1.f, s + step); animating = true; }
+        }
+    }
+
+    float barPeak (const TrackState& tr, const std::vector<float>& rv, double barT, int k) const
+    {
+        const int b0 = (int) std::floor ((double) k * barT * TrackState::kPerSec);
+        const int b1 = juce::jmax (b0, (int) std::floor ((double) (k + 1) * barT * TrackState::kPerSec) - 1);
+        float pk = -1.f;
+        for (int b = juce::jmax (0, b0); b <= b1 && b < TrackState::kBuckets; ++b)
+        {
+            const float v = tr.peaks[(size_t) b].load (std::memory_order_relaxed);
+            if (v < 0.f) continue;
+            const float s = rv[(size_t) (b >> 2)];
+            pk = juce::jmax (pk, v * (s * (2.f - s)));   // ease-out
+        }
+        return pk;
+    }
+
+    // tile'ın çubuk tepe değerleri (iki çubuk sol/sağ dolgu dahil) + parmak izi
+    juce::uint64 tilePeaks (const TrackState& tr, const std::vector<float>& rv, double barT, int ti, int laneH, float* pk) const
+    {
+        juce::uint64 h = 1469598103934665603ull;
+        mix (h, (juce::uint64) laneH); mix (h, dbits (pps)); mix (h, fbits (curScale));
+        for (int j = 0; j < kTileBars + 4; ++j)
+        {
+            const int k = ti * kTileBars - 2 + j;
+            pk[j] = k < 0 ? -1.f : barPeak (tr, rv, barT, k);
+            mix (h, fbits (pk[j]));
+        }
+        return h;
+    }
+
+    WaveTile& tileFor (const TrackState& tr, int ti, int laneH, bool needBlur)
+    {
+        auto& t = tiles[&tr][ti];
+        if (! (t.valid && t.gen == paintGen))   // aynı çizim içinde bir kez doğrula
+        {
+            t.gen = paintGen;
+            float pk[kTileBars + 4];
+            const auto h = tilePeaks (tr, revealOf (tr), 4.0 / pps, ti, laneH, pk);
+            if (! t.valid || t.hash != h)
+            {
+                t.valid = true; t.hash = h; t.hasBlur = false; t.src = {}; t.sharp = {}; t.blur = {};
+                bool any = false;
+                for (float v : pk) any |= v >= 0.002f;   // sessiz yer: çizgi çizme
+                t.empty = ! any;
+                if (any)
+                {
+                    const float sc = curScale;
+                    const int padP = (int) std::lround (kTilePad * sc), tileP = (int) std::lround (kTilePx * sc), hP = (int) std::lround (laneH * sc);
+                    juce::Image im (juce::Image::ARGB, tileP + 2 * padP, hP, true, juce::SoftwareImageType());
+                    {
+                        juce::Graphics ig (im);
+                        ig.addTransform (juce::AffineTransform::scale ((float) (tileP + 2 * padP) / (float) (kTilePx + 2 * kTilePad), (float) hP / (float) laneH));
+                        const float mid = (float) (laneH / 2), half = (float) laneH * 0.5f - 14.f, bw = 2.6f;
+                        const juce::Colour col = Pal::wave;
+                        juce::Path p;
+                        for (int j = 0; j < kTileBars + 4; ++j)
+                        {
+                            if (pk[j] < 0.002f) continue;
+                            const float a = juce::jmax (1.3f, juce::jmin (1.f, std::sqrt (pk[j])) * half);
+                            p.addRoundedRectangle ((float) (j * 4), mid - a, bw, a * 2.f, bw * 0.5f);
+                        }
+                        juce::ColourGradient gr (col.brighter (0.35f).withAlpha (0.95f), 0.f, mid - half, col.withRotatedHue (0.05f).darker (0.1f).withAlpha (0.8f), 0.f, mid + half, false);
+                        gr.addColour (0.5, col.withAlpha (0.95f));
+                        ig.setGradientFill (gr);
+                        ig.fillPath (p);
+                    }
+                    t.src = im;
+                    t.sharp = im.getClippedImage ({ padP, 0, tileP, hP });
+                    t.scale = sc;
+                }
+            }
+        }
+        if (needBlur && ! t.empty && ! t.hasBlur)
+        {
+            // cam efekti eskisi gibi mantıksal çözünürlükte bulanıklaşır / birleşir
+            const auto logical = t.scale == 1.f ? t.src : t.src.rescaled (kTilePx + 2 * kTilePad, laneH, juce::Graphics::highResamplingQuality);
+            juce::Image dst;
+            juce::ImageEffects::applyGaussianBlurEffect (1.8f, logical, dst);
+            t.blur = dst.getClippedImage ({ kTilePad, 0, kTilePx, laneH });
+            t.hasBlur = true;
+        }
+        return t;
+    }
+
+    void evictCaches (const std::vector<std::shared_ptr<TrackState>>& tracks, int ti0, int ti1)
+    {
+        auto alive = [&] (const TrackState* p) { for (auto& t : tracks) if (t.get() == p) return true; return false; };
+        for (auto it = tiles.begin(); it != tiles.end();)
+        {
+            if (! alive (it->first)) { it = tiles.erase (it); continue; }
+            for (auto j = it->second.begin(); j != it->second.end();)
+                j = (j->first < ti0 - 1 || j->first > ti1 + 1) ? it->second.erase (j) : std::next (j);
+            ++it;
+        }
+        for (auto it = layouts.begin(); it != layouts.end();) it = alive (it->first) ? std::next (it) : layouts.erase (it);
+    }
+
+    void sweepGlass()   // tam çizimde 3 kareden uzun süredir kullanılmayan (silinmiş / görünmeyen) cam görüntülerini at
+    {
+        for (auto it = glass.begin(); it != glass.end();)
+            if (glassGen - it->second.gen > 3) { glassPx -= (size_t) (it->second.comp.getWidth() * it->second.comp.getHeight()); it = glass.erase (it); }
+            else ++it;
+    }
+
+    static const juce::Path& fxPath (int t)
+    {
+        static std::map<int, juce::Path> m;
+        auto it = m.find (t);
+        if (it == m.end()) it = m.emplace (t, Icon::fx (t)).first;
+        return it->second;
+    }
+    static const juce::Font& laneFont() { static const juce::Font f = uiFont (13.f, true); return f; }
+    static const juce::Font& rulerFont() { static const juce::Font f = monoFont (10.5f); return f; }
+
     std::unordered_map<const TrackState*, std::vector<float>> reveal;   // waveform dilimlerinin belirme animasyonu (0..1)
     struct Range { double a = 0.0, b = 0.0; };
     struct Hit { std::shared_ptr<TrackState> track; int id = -1, part = 0; };
@@ -1056,7 +1283,7 @@ private:
         {
             stepLoop (now);
             if (waitFn && now >= waitMin && (sourcesReady() || now > waitDeadline)) { auto f = std::move (waitFn); waitFn = nullptr; f(); }
-            if (++tick % 3 == 0) autoPrime (now);
+            if (++tick % 6 == 0) autoPrime (now);   // 60 Hz timer: eski 30 Hz'deki "3 kare" ile aynı sıklık
         }
         // Host Locate'i uyguladı (hedefe vardı) ya da bizden bağımsız başka yere gitti (DAW'da elle taşındı): artık host konumu gösterilir.
         // Bu yön SADECE gösterimi günceller, MIDI göndermez: DAW -> plugin -> DAW döngüsü oluşamaz.
@@ -1077,7 +1304,69 @@ private:
             const double ph = shownTime(), vis = (getWidth() - headerW) / pps;
             if (ph > viewStart + vis * 0.95 || ph < viewStart) viewStart = juce::jmax (0.0, ph - vis * 0.1);
         }
-        if (moving || hostMoved || jobOn || pendingValid || animating || tick % 8 == 0) repaint();
+        updateRepaint (now);
+    }
+
+    // Yeniden çizim kararı: içerik (görünüm, efektler, waveform, seçim...) değiştiyse tam, yalnızca imleç hareket ettiyse dar şerit.
+    // Boşta (oynatma yokken, değişiklik yokken) hiç repaint yok.
+    void updateRepaint (juce::uint32 now)
+    {
+        auto tracks = visibleTracks();
+        const int lh = laneHeight ((int) tracks.size());
+        const double off = headerW - viewStart * pps;
+        const int ti0 = juce::jmax (0, (int) std::floor ((headerW - off) / kTilePx)), ti1 = juce::jmin (maxTile(), (int) std::floor ((getWidth() - off) / kTilePx));
+
+        // waveform belirme animasyonu (kare hızından bağımsız: ≈ 0.08 / 33 ms)
+        animating = false;
+        const float step = 0.08f * juce::jlimit (0.5f, 3.f, (float) (now - lastRevealMs) / 33.3f);
+        lastRevealMs = now;
+        for (auto& t : tracks) advanceReveal (*t, step);
+
+        juce::uint64 h = 1469598103934665603ull;
+        mix (h, (juce::uint64) getWidth()); mix (h, (juce::uint64) getHeight());
+        mix (h, dbits (viewStart)); mix (h, dbits (pps));
+        mix (h, (juce::uint64) Settings::get().colourMode.load());
+        mix (h, (juce::uint64) dragMode); mix (h, (juce::uint64) (dragTrack != nullptr ? (std::uintptr_t) dragTrack.get() : 0));
+        for (int id : selIds) mix (h, (juce::uint64) id);
+        mix (h, (juce::uint64) selId);
+        if ((++sigTick & 1) == 0)   // waveform parmak izi 30 Hz yeter (kaynak pahalı olan kısım)
+        {
+            peakSig = 1469598103934665603ull;
+            float pk[kTileBars + 4];
+            for (auto& t : tracks)
+                for (int ti = ti0; ti <= ti1; ++ti)
+                    mix (peakSig, tilePeaks (*t, revealOf (*t), 4.0 / pps, ti, lh, pk));
+        }
+        mix (h, peakSig);
+        for (auto& t : tracks)
+        {
+            auto fx = t->getEffects();
+            layoutFor (t.get(), fx);   // önbellek son listeyi tutar: adres yeniden kullanımı olmaz
+            mix (h, (juce::uint64) (std::uintptr_t) fx.get());
+            mix (h, (juce::uint64) t->hostColour.load());
+            if (auto par = t->parent.lock()) mix (h, (juce::uint64) par->hostColour.load());
+            mix (h, (juce::uint64) t->displayName().hashCode64());
+            for (const auto& e : *fx) if (isPrepType (e.type)) mix (h, t->isReady (e.id) ? 1u : 2u);
+        }
+
+        const bool full = h != lastSig;
+        lastSig = h;
+        const float px = (float) timeToX (shownTime());
+        const float shown = (px >= (float) headerW && px <= (float) getWidth()) ? px : -1e9f;
+        const bool calib = ownTrack->calib;
+        if (full) { repaint(); lastPx = shown; lastCalib = calib; }
+        else if (shown != lastPx || calib || calib != lastCalib)   // yalnızca imleç: eski + yeni konum etrafında dar şerit
+        {
+            const int hgt = getHeight();
+            if (lastPx > -1e8f) repaint ((int) lastPx - 16, 0, 32, hgt);
+            if (shown > -1e8f) repaint ((int) shown - 16, 0, 32, hgt);
+            lastPx = shown; lastCalib = calib;
+        }
+
+        if (showPerf && perf.roll (now)) repaint (perfRect());
+        else if (! showPerf) perf.winStart = now;
+
+        if (++evictTick % 30 == 0) evictCaches (tracks, ti0, ti1);
     }
 
     //==============================================================
@@ -1105,8 +1394,8 @@ private:
         for (size_t li = 0; li < tracks.size(); ++li)
         {
             auto fx = tracks[li]->getEffects();
-            std::vector<int> rowOf, rowsOf;
-            layoutRows (*fx, rowOf, rowsOf);
+            const auto& lay = layoutFor (tracks[li].get(), fx);
+            const auto& rowOf = lay.rowOf; const auto& rowsOf = lay.rowsOf;
             for (size_t i = 0; i < fx->size(); ++i)
                 if (bubbleRect ((*fx)[i], rulerH + (int) li * lh, lh, rowOf[i], rowsOf[i]).intersects (r)) out.push_back ((*fx)[i].id);
         }
@@ -1188,8 +1477,8 @@ private:
 
         h.track = tracks[(size_t) lane];
         auto fx = h.track->getEffects();
-        std::vector<int> rowOf, rowsOf;
-        layoutRows (*fx, rowOf, rowsOf);
+        const auto& lay = layoutFor (h.track.get(), fx);
+        const auto& rowOf = lay.rowOf; const auto& rowsOf = lay.rowsOf;
         const auto pf = p.toFloat();
         for (int i = (int) fx->size() - 1; i >= 0; --i)
         {
@@ -1316,7 +1605,7 @@ private:
         g.reduceClipRegion (headerW, 0, getWidth() - headerW, rulerH);
 
         const double step = rulerStep();
-        g.setFont (monoFont (10.5f));
+        g.setFont (rulerFont());
         for (double t = std::floor (viewStart / step) * step; timeToX (t) < getWidth(); t += step)
         {
             const int x = (int) timeToX (t);
@@ -1343,47 +1632,70 @@ public:
     }
 
 private:
-    // Yuvarlak uçlu çubuklar; her 20 ms'lik grup ilk görüldüğünde ortadan büyüyerek belirir
     // Cam efekt gövdesi: altındaki waveform hafif bulanık görünür (buzlu cam), üstte renk tonu + parlama.
     // swell (gx < b.x): solda şeffaftan başlayıp gövdeye aynı camla akar, ayrı kutu / kesişim yok.
+    // Bulanık waveform tile'lardan gelir (blur tile başına bir kez); bileşik görüntü içerik değişmedikçe önbellekten basılır.
     void drawGlass (juce::Graphics& g, const TrackState& tr, juce::Rectangle<int> lane, juce::Rectangle<float> b, float gx, float rad,
-                    juce::Colour c1, juce::Colour c2, float al)
+                    juce::Colour c1, juce::Colour c2, float al, int fxId)
     {
         const bool swell = gx < b.getX() - 1.f;
         const juce::Rectangle<float> area (gx, b.getY(), b.getRight() - gx, b.getHeight());
-        const auto vis = area.getSmallestIntegerContainer().getIntersection (lane).getIntersection (getLocalBounds());
+        const auto fullVis = area.getSmallestIntegerContainer().getIntersection (lane).getIntersection (getLocalBounds());
+        const auto vis = fullVis.getIntersection (g.getClipBounds());   // viewport / clip culling
         if (vis.isEmpty()) return;
-        const auto ext = vis.expanded (6, 0).getIntersection (lane);   // blur kenarı solmasın
+        const bool cacheable = vis == fullVis;
 
-        juce::Image src (juce::Image::ARGB, ext.getWidth(), ext.getHeight(), true, juce::SoftwareImageType()), dst;
-        {
-            juce::Graphics ig (src);
-            ig.setOrigin (-ext.getPosition());
-            drawWave (ig, tr, lane, Pal::wave, false);
-        }
-        juce::ImageEffects::applyGaussianBlurEffect (1.8f, src, dst);
+        const double off = headerW - viewStart * pps;
+        const int ti0 = juce::jmax (0, (int) std::floor ((vis.getX() - off) / kTilePx)), ti1 = juce::jmin (maxTile(), (int) std::floor ((vis.getRight() - 1 - off) / kTilePx));
 
-        juce::Image comp (juce::Image::ARGB, vis.getWidth(), vis.getHeight(), true, juce::SoftwareImageType());
+        juce::uint64 key = 1469598103934665603ull;
+        for (float f : { b.getX(), b.getY(), b.getWidth(), b.getHeight(), gx, rad, al }) mix (key, fbits (f));
+        for (int v : { vis.getX(), vis.getY(), vis.getWidth(), vis.getHeight(), (int) c1.getARGB(), (int) c2.getARGB(), swell ? 1 : 0, (int) std::lround (off) })
+            mix (key, (juce::uint64) (juce::uint32) v);
+        for (int ti = ti0; ti <= ti1; ++ti) mix (key, tileFor (tr, ti, lane.getHeight(), false).hash);
+
+        juce::Image comp;
+        if (cacheable)
         {
-            juce::Graphics cg (comp);
-            cg.setOrigin (-vis.getPosition());
-            cg.setColour (Pal::lane.withAlpha (0.55f));   // buz: keskin waveform silikleşir
-            cg.fillRect (area);
-            cg.drawImageAt (dst, ext.getX(), ext.getY());
-            cg.setGradientFill (juce::ColourGradient (c1.withAlpha (0.30f), b.getX(), b.getY(), c2.withAlpha (0.20f), b.getRight(), b.getBottom(), false));
-            cg.fillRect (area);
-            cg.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.17f), 0.f, b.getY(), juce::Colours::white.withAlpha (0.f), 0.f, b.getY() + b.getHeight() * 0.55f, false));
-            cg.fillRect (area);
+            auto it = glass.find (fxId);
+            if (it != glass.end() && it->second.key == key) { it->second.gen = glassGen; comp = it->second.comp; }
         }
-        if (swell)   // sol uç şeffaf, gövdeye doğru yumuşakça belirir
+        if (comp.isNull())
         {
-            juce::Image::BitmapData bd (comp, juce::Image::BitmapData::readWrite);
-            for (int x = 0; x < bd.width; ++x)
+            comp = juce::Image (juce::Image::ARGB, vis.getWidth(), vis.getHeight(), true, juce::SoftwareImageType());
             {
-                const float u = juce::jlimit (0.f, 1.f, ((float) (vis.getX() + x) - gx) / (b.getX() - gx));
-                if (u >= 1.f) break;
-                const float sm = u * u * (3.f - 2.f * u);
-                for (int y = 0; y < bd.height; ++y) ((juce::PixelARGB*) bd.getPixelPointer (x, y))->multiplyAlpha (sm);
+                juce::Graphics cg (comp);
+                cg.setOrigin (-vis.getPosition());
+                cg.setColour (Pal::lane.withAlpha (0.55f));   // buz: keskin waveform silikleşir
+                cg.fillRect (area);
+                for (int ti = ti0; ti <= ti1; ++ti)
+                {
+                    auto& t = tileFor (tr, ti, lane.getHeight(), true);
+                    if (! t.empty) cg.drawImageAt (t.blur, (int) std::lround (off + ti * kTilePx), lane.getY());
+                }
+                cg.setGradientFill (juce::ColourGradient (c1.withAlpha (0.30f), b.getX(), b.getY(), c2.withAlpha (0.20f), b.getRight(), b.getBottom(), false));
+                cg.fillRect (area);
+                cg.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.17f), 0.f, b.getY(), juce::Colours::white.withAlpha (0.f), 0.f, b.getY() + b.getHeight() * 0.55f, false));
+                cg.fillRect (area);
+            }
+            if (swell)   // sol uç şeffaf, gövdeye doğru yumuşakça belirir
+            {
+                juce::Image::BitmapData bd (comp, juce::Image::BitmapData::readWrite);
+                for (int x = 0; x < bd.width; ++x)
+                {
+                    const float u = juce::jlimit (0.f, 1.f, ((float) (vis.getX() + x) - gx) / (b.getX() - gx));
+                    if (u >= 1.f) break;
+                    const float sm = u * u * (3.f - 2.f * u);
+                    for (int y = 0; y < bd.height; ++y) ((juce::PixelARGB*) bd.getPixelPointer (x, y))->multiplyAlpha (sm);
+                }
+            }
+            if (cacheable)
+            {
+                if (glassPx > 6000000) { glass.clear(); glassPx = 0; }   // bellek tavanı (~24 MB)
+                auto& ge = glass[fxId];
+                glassPx -= (size_t) (ge.comp.getWidth() * ge.comp.getHeight());
+                ge.comp = comp; ge.key = key; ge.gen = glassGen;
+                glassPx += (size_t) (comp.getWidth() * comp.getHeight());
             }
         }
         juce::Path shape; shape.addRoundedRectangle (b, rad);
@@ -1394,45 +1706,23 @@ private:
         g.drawImageAt (comp, vis.getX(), vis.getY());
     }
 
-    void drawWave (juce::Graphics& g, const TrackState& tr, juce::Rectangle<int> r, juce::Colour col, bool advance = true)
+    // Waveform: yalnızca clip ile kesişen tile'lar basılır
+    void drawWaveTiles (juce::Graphics& g, const TrackState& tr, juce::Rectangle<int> r)
     {
-        auto& rv = reveal[&tr];
-        if (rv.empty()) rv.assign ((size_t) (TrackState::kBuckets / 4 + 1), 0.f);
-
-        const double t0 = juce::jmax (0.0, xToTime (r.getX())), t1 = xToTime (r.getRight());
-        const int gA = (int) (t0 * TrackState::kPerSec) / 4, gB = juce::jmin (TrackState::kBuckets / 4 - 1, (int) (t1 * TrackState::kPerSec) / 4);
-        for (int gi = gA; gi <= gB; ++gi)
+        const double sc = (double) curScale;
+        const auto clip = g.getClipBounds().getIntersection (r);
+        if (clip.isEmpty()) return;
+        const double off = headerW - viewStart * pps;
+        const int ti0 = juce::jmax (0, (int) std::floor ((clip.getX() - off) / kTilePx)), ti1 = juce::jmin (maxTile(), (int) std::floor ((clip.getRight() - 1 - off) / kTilePx));
+        for (int ti = ti0; ti <= ti1; ++ti)
         {
-            float& s = rv[(size_t) gi];
-            if (s >= 1.f || ! advance) continue;
-            bool heard = false;
-            for (int b = gi * 4; b < gi * 4 + 4; ++b) heard |= tr.peaks[(size_t) b].load (std::memory_order_relaxed) >= 0.f;
-            if (heard) { s = juce::jmin (1.f, s + 0.08f); animating = true; }
+            auto& t = tileFor (tr, ti, r.getHeight(), false);
+            if (t.empty) continue;
+            if (t.scale == 1.f) g.drawImageAt (t.sharp, (int) std::lround (off + ti * kTilePx), r.getY());
+            else   // fiziksel piksel ızgarasına oturt: 1:1 kopya, bulanıklık yok
+                g.drawImageTransformed (t.sharp, juce::AffineTransform::scale ((float) (1.0 / sc))
+                                                     .translated ((float) (std::round ((off + ti * kTilePx) * sc) / sc), (float) (std::round (r.getY() * sc) / sc)), false);
         }
-
-        const float mid = (float) r.getCentreY(), half = (float) r.getHeight() * 0.5f - 14.f, pitch = 4.f, bw = 2.6f;
-        const double barT = (double) pitch / pps;
-        juce::Path p;
-        for (int k = (int) std::floor (t0 / barT); (double) k * barT < t1; ++k)
-        {
-            const int b0 = (int) std::floor ((double) k * barT * TrackState::kPerSec);
-            const int b1 = juce::jmax (b0, (int) std::floor ((double) (k + 1) * barT * TrackState::kPerSec) - 1);
-            float pk = -1.f;
-            for (int b = juce::jmax (0, b0); b <= b1 && b < TrackState::kBuckets; ++b)
-            {
-                const float v = tr.peaks[(size_t) b].load (std::memory_order_relaxed);
-                if (v < 0.f) continue;
-                const float s = rv[(size_t) (b >> 2)];
-                pk = juce::jmax (pk, v * (s * (2.f - s)));   // ease-out
-            }
-            if (pk < 0.002f) continue;   // sessiz yer: çizgi çizme
-            const float a = juce::jmax (1.3f, juce::jmin (1.f, std::sqrt (pk)) * half);
-            p.addRoundedRectangle ((float) timeToX ((double) k * barT), mid - a, bw, a * 2.f, bw * 0.5f);
-        }
-        juce::ColourGradient gr (col.brighter (0.35f).withAlpha (0.95f), 0.f, mid - half, col.withRotatedHue (0.05f).darker (0.1f).withAlpha (0.8f), 0.f, mid + half, false);
-        gr.addColour (0.5, col.withAlpha (0.95f));
-        g.setGradientFill (gr);
-        g.fillPath (p);
     }
 
     bool trackColour (const std::shared_ptr<TrackState>& t, juce::Colour& out) const   // DAW track rengi (ayar kapalıysa / host bildirmediyse false)
@@ -1447,12 +1737,18 @@ private:
 
     void drawLane (juce::Graphics& g, const std::shared_ptr<TrackState>& tr, juce::Rectangle<int> r, int index)
     {
+        const auto clip = g.getClipBounds();
+        if (! clip.intersects (r)) return;   // viewport culling: görünmeyen / clip dışı lane
         auto head = r.removeFromLeft (headerW);
         const bool own = tr == ownTrack || tr->parent.lock() == ownTrack;
+        const bool drawHead = clip.getX() < headerW;   // dar imleç şeridinde başlık / metin yeniden çizilmez
+        auto fx = tr->getEffects();
 
         juce::Colour tc;
         const bool tint = trackColour (tr, tc), fullTint = tint && Settings::get().colourMode.load() == 1;   // 1 tam (başlık + içi), 2 kısmi (sadece başlık)
         const auto ink = tint ? (tc.interpolatedWith (juce::Colours::black, 0.35f).getPerceivedBrightness() > 0.6f ? juce::Colour (0xff111113) : juce::Colours::white) : Pal::text;
+        if (drawHead)
+        {
         const bool dragged = dragMode == 4 && tr == dragTrack;   // sürüklenen kanal belirgin
         if (tint)   // track bilgisi: soldan renk, sağa doğru siyaha gradient
         {
@@ -1466,11 +1762,10 @@ private:
         g.setColour (tint ? ink.withAlpha (0.85f) : own ? Pal::wave : Pal::faint);
         g.fillEllipse ((float) head.getX() + 14.f, (float) head.getY() + 16.f, 7.f, 7.f);
         g.setColour (tint ? ink : own ? Pal::text : Pal::dim);
-        g.setFont (uiFont (13.f, true));
+        g.setFont (laneFont());
         g.drawText (tr->displayName(), head.getX() + 28, head.getY() + 10, head.getWidth() - 34, 19, juce::Justification::left, true);
 
         // efekt ikonları
-        auto fx = tr->getEffects();
         const auto ir = iconRects (head, (int) fx->size());
         for (size_t i = 0; i < ir.size(); ++i)
         {
@@ -1482,13 +1777,16 @@ private:
                                                      (e.muted ? juce::Colour (0xff4a4a4f) : fxC2 (e.type)).withAlpha (al), b.getRight(), b.getBottom(), false));
             g.fillRoundedRectangle (b, b.getWidth() * 0.32f);
             g.setColour (juce::Colours::white.withAlpha (al));
-            g.fillPath (Icon::fx (e.type), Icon::fx (e.type).getTransformToScaleToFit (b.reduced (b.getWidth() * 0.2f), true));
+            const auto& hip = fxPath (e.type);
+            g.fillPath (hip, hip.getTransformToScaleToFit (b.reduced (b.getWidth() * 0.2f), true));
             if (isSel (e.id))
             {
                 g.setColour (juce::Colours::white);
                 g.drawRoundedRectangle (b.expanded (1.5f), b.getWidth() * 0.32f + 1.5f, 1.6f);
             }
         }
+
+        }   // drawHead
 
         auto laneCol = index % 2 ? Pal::lane.brighter (0.015f) : Pal::lane;
         if (fullTint)   // track listesi: sol baştan renk, sağa doğru koyu lane rengine sönen gradient
@@ -1503,17 +1801,16 @@ private:
 
         const double step = rulerStep();
         g.setColour (juce::Colours::white.withAlpha (0.035f));
-        for (double t = std::floor (viewStart / step) * step; timeToX (t) < getWidth(); t += step)
+        for (double t = std::floor (xToTime ((double) juce::jmax (headerW, clip.getX())) / step) * step; timeToX (t) < juce::jmin (getWidth(), clip.getRight() + 1); t += step)
             g.drawVerticalLine ((int) timeToX (t), (float) r.getY(), (float) r.getBottom());
         g.setColour (juce::Colours::white.withAlpha (0.05f));
         g.drawHorizontalLine (r.getCentreY(), (float) r.getX(), (float) r.getRight());
 
-        animating = false;
-        drawWave (g, *tr, r, Pal::wave);
+        drawWaveTiles (g, *tr, r);
 
         // efektler
-        std::vector<int> rowOf, rowsOf;
-        layoutRows (*fx, rowOf, rowsOf);
+        const auto& lay = layoutFor (tr.get(), fx);
+        const auto& rowOf = lay.rowOf; const auto& rowsOf = lay.rowsOf;
         const double bpm = effBpm (tr->hostBpm);
         const juce::Colour m1 (0xff7c7c82), m2 (0xff4a4a4f);
         for (size_t i = 0; i < fx->size(); ++i)
@@ -1521,6 +1818,13 @@ private:
             const auto& e = (*fx)[i];
             const auto c1 = e.muted ? m1 : fxC1 (e.type), c2 = e.muted ? m2 : fxC2 (e.type);
             const auto b = bubbleRect (e, r.getY(), r.getHeight(), rowOf[i], rowsOf[i]);
+            {   // viewport culling: stutter dilimleri sola, delay yankıları sağa taşar; swell solda başlar
+                float xl = b.getX(), xr = b.getRight();
+                if (e.type == ReverseReverb) xl = juce::jmin (xl, (float) timeToX (e.start - leadSeconds (e, bpm)));
+                else if (e.type == Stutter) xl = juce::jmin (xl, (float) timeToX (e.start - stutterReps (e, bpm) * stutterSlice (e.div, bpm)));
+                else if (e.type == Delay) xr = juce::jmax (xr, (float) timeToX (e.start + e.length + delayReps (e, bpm) * stutterSlice (e.div, bpm)));
+                if (xr + 8.f < (float) clip.getX() || xl - 8.f > (float) clip.getRight()) continue;
+            }
             const bool sel = isSel (e.id);
             const bool needs = isPrepType (e.type);
             const bool ready = ! needs || tr->isReady (e.id);
@@ -1561,7 +1865,7 @@ private:
             juce::Path bp; bp.addRoundedRectangle (b, rad);
             const bool rr = e.type == ReverseReverb;
             const float gx = rr ? juce::jmin ((float) timeToX (e.start - leadSeconds (e, bpm)), b.getX() - 2.f) : b.getX();
-            drawGlass (g, *tr, r, b, gx, rad, c1, c2, al);
+            drawGlass (g, *tr, r, b, gx, rad, c1, c2, al, e.id);
 
             // cam kenarı: üstte parlak, altta efekt renginde. Swell'in sol kenarı yok, üst / alt çizgiler şeffaftan belirir
             const auto rim = sel ? juce::Colours::white : c1.withAlpha (0.8f * al);
@@ -1599,7 +1903,7 @@ private:
                     g.setColour (juce::Colours::white.withAlpha ((e.muted ? 0.26f : 0.42f) * al));
                     for (int ty : types)
                     {
-                        const auto ip = Icon::fx (ty);
+                        const auto& ip = fxPath (ty);
                         g.fillPath (ip, ip.getTransformToScaleToFit (juce::Rectangle<float> (isz, isz).withPosition (x, b.getCentreY() - isz * 0.5f), true));
                         x += isz + gap;
                     }

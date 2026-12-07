@@ -309,12 +309,15 @@ struct Settings
     std::atomic<bool> autoPrime { true };   // efekt değişince kaynağı MMC ile kendiliğinden tara
     std::atomic<double> syncMs { 0.0 };     // imleç gecikmesi: ses cihazı + host tamponu kadar geriden gösterilir
     std::atomic<int> colourMode { 0 };      // DAW track renkleri: 0 kapalı, 1 tam, 2 kısmi (sadece sol başlık)
+    std::atomic<bool> gpu { true };         // OpenGL (GPU) çizim; kapalı ya da başlatılamazsa yazılım (CPU) çizimi
+    std::atomic<bool> perf { false };       // FPS / çizim süresi sayacı
     static Settings& get() { static Settings s; return s; }
     void save() const
     {
         cacheDir().createDirectory();
         cacheDir().getChildFile ("settings.txt").replaceWithText ("auto2=" + juce::String (autoPrime ? 1 : 0) + "\nsync=" + juce::String (syncMs.load())
-                                                                  + "\ncolor=" + juce::String (colourMode.load()) + "\n");
+                                                                  + "\ncolor=" + juce::String (colourMode.load())
+                                                                  + "\ngpu=" + juce::String (gpu ? 1 : 0) + "\nperf=" + juce::String (perf ? 1 : 0) + "\n");
     }
 private:
     Settings()
@@ -326,6 +329,8 @@ private:
             if (k == "auto2") autoPrime = v.getIntValue() != 0;   // eski "auto" anahtarı hiç okunmuyordu; yeni anahtar + varsayılan açık
             if (k == "sync") syncMs = juce::jlimit (0.0, 1000.0, v.getDoubleValue());
             if (k == "color") colourMode = juce::jlimit (0, 2, v.getIntValue());
+            if (k == "gpu") gpu = v.getIntValue() != 0;
+            if (k == "perf") perf = v.getIntValue() != 0;
         }
     }
 };

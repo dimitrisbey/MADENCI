@@ -41,5 +41,5 @@ if(MSVC)
 endif()
 
 target_link_libraries(MADENCI
-    PRIVATE juce::juce_audio_utils MadenciAssets
+    PRIVATE juce::juce_audio_utils juce::juce_opengl MadenciAssets
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)

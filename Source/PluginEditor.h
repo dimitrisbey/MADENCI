@@ -1,5 +1,6 @@
 #pragma once
 #include "PluginProcessor.h"
+#include <juce_opengl/juce_opengl.h>
 #include "Timeline.h"
 
 // Nota seçici (stutter / fan hızı): solda küçük etiket, yanında çipler
@@ -388,6 +389,7 @@ private:
     TimelineComponent timeline;
     FxPanel panel;
     juce::TextButton scanBtn { "Tara" };
+    juce::TextButton gpuBtn { "GPU" }, perfBtn { "FPS" };   // render modu (GPU / CPU) ve FPS + çizim süresi sayacı
     ColourBtn colourBtn;
     int lastColourOn = 1;       // sol tıkla açılınca dönülecek mod
     IconButton prevBtn, playBtn, loopBtn, undoBtn, redoBtn, fullBtn;
@@ -407,6 +409,22 @@ private:
     unsigned seenRev = 0;
     std::vector<int> cardMap;   // kart -> efekt: -1 ana efekt, -2 FAN katmanı, >= 0 alt efekt sırası
     int shownId = -1, shownCount = 0;
+
+    // GPU (OpenGL) çizim. Başlatılamazsa ya da kapatılırsa JUCE'un yazılım (CPU) çizimi devam eder.
+    struct GlWatch : juce::OpenGLRenderer
+    {
+        std::atomic<bool> ready { false };
+        void newOpenGLContextCreated() override { ready = true; }
+        void renderOpenGL() override {}
+        void openGLContextClosing() override { ready = false; }
+    };
+    GlWatch glWatch;          // glCtx'ten ÖNCE bildirilir: sonra yıkılır
+    juce::OpenGLContext glCtx;
+    bool gpuOn = false;
+    juce::uint32 gpuSince = 0;
+    void setGpu (bool on);
+    void setPerf (bool on);
+    void styleToggle (juce::TextButton&, bool on);
 
     void timerCallback() override;
     void refreshPanel();
