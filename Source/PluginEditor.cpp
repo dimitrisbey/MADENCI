@@ -13,7 +13,7 @@ void MadenciEditor::applyNativeFullscreen() {}
 
 // Otomasyon: efekt sesinin başından sonuna 64 noktalı eğri, her kontrol için (ki = FxCard::k indeksi, bkz. curveOf). Fareyle çiz, çift tık = sıfırla.
 // Orta çizgi = kontrolün ayarlı değeri, yukarı = üst sınır, aşağı = alt sınır (Pan'da yukarı = sol).
-struct AutoEditor : juce::Component
+struct AutoEditor : juce::Component, private juce::Timer
 {
     std::shared_ptr<TrackState> st;
     int id;
@@ -24,6 +24,10 @@ struct AutoEditor : juce::Component
     juce::String title, topTxt, botTxt;
     float v[kPanN] = {};
     int last = -1;
+    bool big = false, notchHot = false;
+    double lastU = -2.0;
+    std::function<double()> playU;                  // efekt penceresinde oynatma konumu 0..1 (pencere dışında < 0)
+    std::function<void (const float*)> onToggle;    // çentik: küçük <-> büyük (güncel eğriyi taşır)
 
     AutoEditor (std::shared_ptr<TrackState> s, const Effect& e, int k, int sb, juce::String ttl, juce::String top, juce::String bot)
         : st (std::move (s)), id (e.id), ki (k), sub (sb), isPan (k == 4), col (fxInfo ((sb >= 0 ? e.subs[(size_t) sb] : e).type).colour),
@@ -31,7 +35,13 @@ struct AutoEditor : juce::Component
     {
         std::copy (curveOf (sb >= 0 ? e.subs[(size_t) sb] : e, k), curveOf (sb >= 0 ? e.subs[(size_t) sb] : e, k) + kPanN, v);
         setSize (360, 200);
+        startTimerHz (30);
     }
+
+    juce::Rectangle<float> notch() const { return { getWidth() * 0.5f - 17.f, 0.f, 34.f, 10.f }; }
+    void timerCallback() override { const double u = playU ? playU() : -1.0; if (u != lastU) { lastU = u; repaint(); } }
+    void mouseMove (const juce::MouseEvent& e) override { const bool h = notch().expanded (6.f, 4.f).contains (e.position); if (h != notchHot) { notchHot = h; repaint(); } }
+    void mouseExit (const juce::MouseEvent&) override { if (notchHot) { notchHot = false; repaint(); } }
 
     float sgn() const { return isPan ? -1.f : 1.f; }   // pan'da yukarı = sol (-1)
     juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedTop (34.f).reduced (16.f, 12.f); }
@@ -40,6 +50,12 @@ struct AutoEditor : juce::Component
     void paint (juce::Graphics& g) override
     {
         const auto r = plot();
+        g.setColour (notchHot ? Pal::text : Pal::dim.withAlpha (0.6f));   // çentik: tıkla = büyüt / küçült
+        g.fillRoundedRectangle (notch(), 4.f);
+        g.setColour (Pal::card);
+        { const auto n = notch(); const float cx = n.getCentreX(), cy = n.getCentreY() + (big ? -1.f : 1.f), d = big ? 2.5f : -2.5f;
+          juce::Path ch; ch.startNewSubPath (cx - 5.f, cy + d); ch.lineTo (cx, cy - d); ch.lineTo (cx + 5.f, cy + d);
+          g.strokePath (ch, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded)); }
         g.setColour (Pal::text);
         g.setFont (uiFont (14.f, true).withExtraKerningFactor (0.12f));
         g.drawText (title, 16, 8, 170, 22, juce::Justification::centredLeft, false);
@@ -69,17 +85,50 @@ struct AutoEditor : juce::Component
         g.fillPath (fill);
         g.setColour (juce::Colour (col).brighter (0.2f));
         g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        if (lastU >= 0.0)   // timeline çizgisi: dinlerken efektin neresinde olduğumuz
+        {
+            const float x = r.getX() + r.getWidth() * (float) juce::jlimit (0.0, 1.0, lastU);
+            g.setColour (juce::Colours::white.withAlpha (0.9f));
+            g.fillRect (x - 0.75f, r.getY(), 1.5f, r.getHeight());
+        }
     }
 
-    void mouseDown (const juce::MouseEvent& e) override { FxHistory::get().beginGesture(); last = -1; draw (e.position); }   // çizim = tek Undo işlemi
-    void mouseDrag (const juce::MouseEvent& e) override { draw (e.position); }
-    void mouseUp (const juce::MouseEvent&) override { if (auto* h = FxHistory::peek()) h->endGesture(); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (notch().expanded (6.f, 4.f).contains (e.position))
+        {
+            // pencere kendi tıklamasında silinmesin: kapatma + yeniden açma bir sonraki turda
+            last = -1;
+            auto box = juce::Component::SafePointer<juce::CallOutBox> (findParentComponentOfClass<juce::CallOutBox>());
+            auto cb = onToggle; std::vector<float> cur (v, v + kPanN);
+            juce::MessageManager::callAsync ([box, cb, cur] { if (box != nullptr) box->exitModalState (0); if (cb) cb (cur.data()); });
+            return;
+        }
+        FxHistory::get().beginGesture(); last = -1; draw (e.position, e.mods.isShiftDown());   // çizim = tek Undo işlemi
+    }   // çizim = tek Undo işlemi
+    void mouseDrag (const juce::MouseEvent& e) override { if (last >= 0) draw (e.position, e.mods.isShiftDown()); }
+    void mouseUp (const juce::MouseEvent&) override { if (last < 0) return; if (auto* h = FxHistory::peek()) h->endGesture(); last = -1; }
     void mouseDoubleClick (const juce::MouseEvent&) override { std::fill (std::begin (v), std::end (v), 0.f); push(); }
 
-    void draw (juce::Point<float> p)
+    void draw (juce::Point<float> p, bool smooth = false)
     {
         const auto r = plot();
         const int i = juce::jlimit (0, kPanN - 1, juce::roundToInt ((p.x - r.getX()) / r.getWidth() * (float) (kPanN - 1)));
+        if (smooth)   // Shift + sol tık sürükle: fırçanın geçtiği yerde çizgiyi yumuşat (ağırlıklı ortalama; üstünden tekrar geçtikçe artar)
+        {
+            const int a = last < 0 ? i : last, lo = juce::jmax (0, juce::jmin (a, i) - 3), hi = juce::jmin (kPanN - 1, juce::jmax (a, i) + 3);
+            float src[kPanN]; std::copy (std::begin (v), std::end (v), src);
+            for (int k = lo; k <= hi; ++k)
+            {
+                float sum = 0.f, wsum = 0.f;
+                for (int j = juce::jmax (0, k - 3); j <= juce::jmin (kPanN - 1, k + 3); ++j) { const float w = (float) (4 - std::abs (j - k)); sum += src[j] * w; wsum += w; }
+                v[k] = sum / wsum;
+            }
+            last = i;
+            push();
+            return;
+        }
         float val = juce::jlimit (-1.f, 1.f, sgn() * (r.getCentreY() - p.y) / (r.getHeight() * 0.5f));
         if (std::abs (val) < 0.05f) val = 0.f;   // merkeze yapış
         const int from = last < 0 ? i : last;     // hızlı sürüklemede boşluk kalmasın: son noktadan doğrusal doldur
@@ -311,18 +360,48 @@ void MadenciEditor::showToast (const juce::String& m)
     toastUntil = juce::Time::getMillisecondCounter() + 6000;
 }
 
+// Otomasyon penceresi: küçük = knob'un yanında callout, büyük = plugin ekranının ortasında (çentikle geçiş)
+static void showAutoEditor (std::shared_ptr<TrackState> t, const Effect& e, int ki, int sub, juce::String ttl, juce::String top, juce::String bot,
+                            juce::Rectangle<int> target, juce::Component::SafePointer<juce::Component> ed, std::function<double()> playU, const float* curve, bool big)
+{
+    auto ae = std::make_unique<AutoEditor> (t, e, ki, sub, ttl, top, bot);
+    if (curve != nullptr) std::copy (curve, curve + kPanN, ae->v);
+    ae->playU = playU; ae->big = big;
+    if (big && ed != nullptr) ae->setSize (juce::jlimit (520, 1000, (int) (ed->getWidth() * 0.7f)), juce::jlimit (300, 520, (int) (ed->getHeight() * 0.65f)));
+    ae->onToggle = [=] (const float* cur) { showAutoEditor (t, e, ki, sub, ttl, top, bot, target, ed, playU, cur, ! big); };
+    if (big && ed != nullptr)
+    {
+        auto& box = juce::CallOutBox::launchAsynchronously (std::move (ae), target, nullptr);
+        box.setArrowSize (0.f);
+        box.setCentrePosition (ed->getScreenBounds().getCentre());
+    }
+    else juce::CallOutBox::launchAsynchronously (std::move (ae), target, nullptr);
+}
+
 void MadenciEditor::openAuto (int ki, juce::Component& src, int sub)
 {
     std::shared_ptr<TrackState> t; Effect e;
     if (! timeline.getSelected (t, e) || sub >= (int) e.subs.size()) return;
     const auto& x = sub >= 0 ? e.subs[(size_t) sub] : e;
     auto& kn = static_cast<Knob&> (src);
-    auto val = [&kn] (double v) { return kn.fmt ? kn.fmt (v) : juce::String (v, kn.decimals) + kn.suffix; };
+    auto val = [&kn] (double v) { return kn.text (v); };
     juce::String ttl = kn.name.toUpperCase(), top = val (kn.getMaximum()), bot = val (kn.getMinimum());
     if (ki == 4) { ttl = "PAN"; top = TR ("SOL"); bot = TR ("SAĞ"); }
     else if (ki == 6) { ttl = "DRY/WET"; top = "WET"; bot = "DRY"; }
     else if (ki < 3 && ki == fxInfo (x.type).n - 1) { ttl = TR ("SEVİYE"); top = TR ("YÜKSEK"); bot = TR ("SESSİZ"); }
-    juce::CallOutBox::launchAsynchronously (std::make_unique<AutoEditor> (t, e, ki, sub, ttl, top, bot), src.getScreenBounds(), nullptr);
+    const int eid = e.id;
+    juce::Component::SafePointer<MadenciEditor> sp (this);
+    auto playU = [sp, eid, sub] () -> double
+    {
+        if (sp == nullptr) return -1.0;
+        std::shared_ptr<TrackState> ts; Effect fx;
+        if (! sp->timeline.getSelected (ts, fx) || fx.id != eid || sub >= (int) fx.subs.size()) return -1.0;
+        const double bpm = effBpm (ts->hostBpm), now = sp->timeline.shownTime();
+        double a, b;
+        if (sub >= 0) modWindowSub (fx, sub, bpm, a, b); else modWindow (fx, fx.start, fx.length, bpm, a, b);
+        return now < a || now > b ? -1.0 : b > a ? (now - a) / (b - a) : 0.0;
+    };
+    showAutoEditor (t, e, ki, sub, ttl, top, bot, src.getScreenBounds(), sp.getComponent(), playU, nullptr, false);
 }
 
 void MadenciEditor::editCard (int ci, const std::function<void (Effect&)>& fn)

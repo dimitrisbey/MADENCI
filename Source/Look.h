@@ -443,6 +443,9 @@ struct Knob : juce::Slider, private juce::Timer
     bool hasAuto = false, autoLive = false;     // kontrolde otomasyon eğrisi var (köşede nokta) / çalarken eğri şu an etkin
     double autoValue = 0.0;                     // etkinken otomasyonun o anki değeri: yay, ibre ve yazı bunu gösterir (knob'un kendi değeri = ayar, değişmez)
 
+    // String(double, 0) JUCE'ta "gerektiği kadar basamak" demek (25.0423): 0 basamakta tamsayıya yuvarla
+    juce::String text (double v) const { return fmt ? fmt (v) : (decimals == 0 ? juce::String (juce::roundToInt (v)) : juce::String (v, decimals)) + suffix; }
+
     void setAuto (bool has, bool live, double v)
     {
         if (has == hasAuto && live == autoLive && (! live || v == autoValue)) return;
@@ -543,7 +546,7 @@ struct Knob : juce::Slider, private juce::Timer
         auto txt = b.withTop (k.getBottom() + 1.f).toNearestInt();
         g.setColour (Pal::text);
         g.setFont (monoFont (12.f));
-        g.drawText (fmt ? fmt (shown) : juce::String (shown, decimals) + suffix, txt.removeFromTop (15), juce::Justification::centred, false);
+        g.drawText (text (shown), txt.removeFromTop (15), juce::Justification::centred, false);
         g.setColour (Pal::dim);
         g.setFont (uiFont (11.5f).withExtraKerningFactor (0.02f));
         g.drawText (name, txt, juce::Justification::centredTop, false);
