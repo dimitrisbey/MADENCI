@@ -374,7 +374,7 @@ void MadenciEditor::bindCard (int ci)
     bind (10, [] (Effect& f, float v) { f.dark = v > 0.5f; });
     bind (11, [] (Effect& f, float v) { f.tail = juce::jlimit (0.f, 1.f, v * 0.01f); });
     bind (12, [] (Effect& f, float v) { f.rnd = juce::jlimit (0.f, 1.f, v * 0.01f); });
-    bind (13, [] (Effect& f, float v) { f.scale = juce::jlimit (0, 24, juce::roundToInt (v)); });
+    bind (13, [] (Effect& f, float v) { f.scale = juce::jlimit (0, 23, juce::roundToInt (v)); f.scaleAuto = false; });
     c.notes.onPick = [this, ci] (int d) { editCard (ci, [d] (Effect& f) { f.div = d; }); };
     c.fanNotes.onPick = [this, ci] (int d) { editCard (ci, [d] (Effect& f) { f.fanDiv = d; }); };
     c.k[4].fmt = [] (double v)
@@ -509,7 +509,6 @@ void MadenciEditor::syncValues()
 {
     std::shared_ptr<TrackState> t; Effect e;
     if (! timeline.getSelected (t, e)) return;
-    const bool playing = timeline.isPlayingNow();
     const double now = timeline.shownTime(), bpm = effBpm (t->hostBpm);
     for (size_t ci = 0; ci < cardMap.size() && ci < panel.cards.size(); ++ci)
     {
@@ -538,7 +537,8 @@ void MadenciEditor::syncValues()
         {
             double v = 0.0;
             const bool has = hasCurve (x, ki);
-            c.k[(size_t) ki].setAuto (has, has && playing && autoShown (x, ki, e.start, e.length, bpm, now, v, kind >= 0 ? &e : nullptr, kind), v);
+            const bool live = has && autoShown (x, ki, e.start, e.length, bpm, now, v, kind >= 0 ? &e : nullptr, kind);   // v önce dolsun: argüman sırası belirsiz
+            c.k[(size_t) ki].setAuto (has, live, v);
         }
     }
 }

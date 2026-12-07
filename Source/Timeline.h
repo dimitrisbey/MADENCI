@@ -1028,7 +1028,7 @@ private:
             // cam efekti eskisi gibi mantıksal çözünürlükte bulanıklaşır / birleşir
             const auto logical = t.scale == 1.f ? t.src : t.src.rescaled (kTilePx + 2 * kTilePad, laneH, juce::Graphics::highResamplingQuality);
             juce::Image dst;
-            juce::ImageEffects::applyGaussianBlurEffect (1.8f, logical, dst);
+            juce::ImageEffects::applyGaussianBlurEffect (1.2f, logical, dst);
             t.blur = dst.getClippedImage ({ kTilePad, 0, kTilePx, laneH });
             t.hasBlur = true;
         }

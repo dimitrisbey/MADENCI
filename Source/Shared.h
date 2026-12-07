@@ -32,7 +32,7 @@ inline const FxInfo& fxInfo (int t)
         { "Telefon",        0xffffd60a, { { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 1, 1.0, 600.0 },
         // Harmony: Voices (1..8) / Width (%) / Seviye; Humanize ve Scale kendi knob'larında. Bölgenin kaynağından önceden render edilir (sadece armoni sesleri; lead kuru sesten gelir)
         { "Harmony",        0xffff6b9d, { { "Voices", 1.f, 8.f, 3.f, 1.f }, { "Width", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 3, 1.5, 12.0 },
-        // Wider: stereo genişletme (mono kaynakta ilişkisizleştirme). Burn: yüksek sıcaklıklı satürasyon, Mod knob'u BURN / BEAST. Vocoder: vokal modülatör, dahili taşıyıcı; Mod = ROBOT / CHORD / CHOIR / NOISE, Scale = taşıyıcı anahtarı (AUTO = vokalin perdesini izler)
+        // Wider: stereo genişletme (mono kaynakta ilişkisizleştirme). Burn: yüksek sıcaklıklı satürasyon, Mod knob'u BURN / BEAST. Vocoder: vokal modülatör, dahili taşıyıcı; Mod = ROBOT / CHORD / CHOIR / NOISE, Scale = taşıyıcı anahtarı (kaynaktan bulunan key'e kendiliğinden çekilir)
         { "Wider",        0xff64d2ff, { { "Genişlik", 0.f, 100.f, 60.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 1.0, 600.0 },
         { "Burn",         0xffff3b1d, { { "Sıcaklık", 0.f, 100.f, 50.f, 1.f, "%" }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 1.0, 600.0 },
         { "Vocoder",      0xffc7f464, { { "Bant", 4.f, 32.f, 16.f, 1.f }, { "Seviye", 0.0f, 1.5f, 1.0f, 0.01f } }, 2, 2.0, 600.0 }
@@ -76,7 +76,8 @@ struct Effect
     int mode = 0;                       // Burn: 0 burn, 1 beast. Vocoder: 0 robot, 1 chord, 2 choir, 3 noise. Reverse Reverb: 0 chamber, 1 hall, 2 room, 3 plate. Telefon: 0 phone, 1 radio, 2 walkie-talkie, 3 amplifier. Harmony: kullanılmaz
     float tail = 0.5f;                  // Reverse Reverb: kuyruk (0..1), bkz. revTailSec
     float rnd = 0.3f;                   // Harmony: Humanize (zamanlama + perde dalgası)
-    int scale = 24;                     // Harmony: 0..11 majör (C..B), 12..23 minör, 24 = otomatik (kaynaktan bulunur)
+    int scale = 0;                      // Harmony / Vocoder: 0..11 majör (C..B), 12..23 minör
+    bool scaleAuto = true;              // true: key kaynak sesten bulunur ve knob oraya çekilir (worker, detectKeys). Knob'a dokununca false
     float fanSmooth = 2.f;              // FAN geçiş süresi (ms): açık <-> kapalı yumuşatma
     float reverb = 0.f;                 // Stutter: tekrarlara reverb (0 = yok, 1 = tam)
     int parent = 0;                     // yalnızca motor listesinde (flattenFx): alt efektin ana efektinin id'si, 0 = ana efekt
@@ -123,7 +124,7 @@ inline const ParamDef kReverb { "Reverb", 0.f, 100.f, 0.f, 1.f, "%" };
 inline const ParamDef kDark { "Karanlık", 0.f, 1.f, 0.f, 1.f };
 inline const ParamDef kTail { "Kuyruk", 0.f, 100.f, 50.f, 1.f, "%" };
 inline const ParamDef kRandom { "Humanize", 0.f, 100.f, 30.f, 1.f, "%" };
-inline const ParamDef kScale { "Scale", 0.f, 24.f, 24.f, 1.f };
+inline const ParamDef kScale { "Scale", 0.f, 23.f, 0.f, 1.f };
 inline const char* const kRevModeNames[4] = { "CHAMBER", "HALL", "ROOM", "PLATE" };
 inline const char* const kPhoneModeNames[4] = { "PHONE", "RADIO", "WALKIE", "AMP" };
 inline const char* const kBurnModeNames[2] = { "BURN", "BEAST" };
@@ -131,8 +132,8 @@ inline const char* const kVocoderModeNames[4] = { "ROBOT", "CHORD", "CHOIR", "NO
 inline juce::String scaleName (int v)
 {
     static const char* const n[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
-    v = juce::jlimit (0, 24, v);
-    return v == 24 ? juce::String ("AUTO") : juce::String (n[v % 12]) + (v >= 12 ? " min" : " maj");
+    v = juce::jlimit (0, 23, v);
+    return juce::String (n[v % 12]) + (v >= 12 ? " min" : " maj");
 }
 
 // Reverse Reverb kuyruğu (sn): knob 0..1 -> 0.1 .. 6 sn (üstel), 0.5 ~ 0.77 sn
@@ -203,7 +204,7 @@ inline KnobRange knobRange (const Effect& e, int ki)
         case 10: return { e.dark ? 1.f : 0.f, 0.f, 1.f };
         case 11: return { e.tail, 0.f, 1.f };
         case 12: return { e.rnd, 0.f, 1.f };
-        case 13: return { (float) e.scale, 0.f, 24.f };
+        case 13: return { (float) e.scale, 0.f, 23.f };
         default: { const int i = juce::jlimit (0, 2, ki); const auto& d = fxInfo (e.type).p[i]; return { e.p[i], d.mn, d.mx }; }
     }
 }

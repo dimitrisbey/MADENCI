@@ -207,7 +207,7 @@ MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) cons
     else if (e.type == Harmony)   // a: ses sayısı, div: scale, rv: width, b: humanize
     {
         k.a = (float) juce::jlimit (1, 8, juce::roundToInt (autoKnob (e, 0, 0.0)));
-        k.div = juce::jlimit (0, 24, juce::roundToInt (autoKnob (e, 13, 0.0)));
+        k.div = juce::jlimit (0, 23, juce::roundToInt (autoKnob (e, 13, 0.0)));
         k.rv = juce::jlimit (0.f, 1.f, autoKnob (e, 1, 0.0) * 0.01f); k.b = juce::jlimit (0.f, 1.f, autoKnob (e, 12, 0.0));
     }
     else { k.a = (float) stutterReps (e, bpm); k.div = e.div; k.bpm = bpm; k.rv = autoKnob (e, 9, 0.0); }
@@ -290,7 +290,7 @@ void MadenciProcessor::work (juce::Thread& t)
         {
             const juce::ScopedLock l (workLock);
             for (auto& L : lanes) { const juce::SpinLock::ScopedLockType fl (L->fxLock); L->fxRetired.clear(); }   // audio thread'in bıraktığı eski listeler burada düşer
-            for (auto& L : lanes) if (L->active) { L->state->fillSpares(); refreshPreps (*L); publishFxIndex (*L); }
+            for (auto& L : lanes) if (L->active) { L->state->fillSpares(); refreshPreps (*L); detectKeys (*L); publishFxIndex (*L); }
             const auto now = juce::Time::getMillisecondCounter();
             if (now - lastPlayMs.load() < 500)   // çalarken önümüzdeki parçaları önceden ayır: audio thread'de new olmasın
             {
@@ -388,6 +388,37 @@ bool MadenciProcessor::readSrc (Lane& L, juce::int64 s, juce::int64 n, float* ds
 {
     // Kaynak: bir kez duyulmuş her ses (waveform'u görünen yer) önbellekte durur; tarama gerekmez, efekt koyulduğu / değiştirildiği anda render edilir
     return L.state->captured (s, n) && L.state->readAudio (s, n, dst);
+}
+
+// Scale otomatik (scaleAuto) olan Harmony / Vocoder efektlerinin key'ini kaynak sesten bulur, knob'u oraya çeker (geçmişe yazılmaz)
+void MadenciProcessor::detectKeys (Lane& L)
+{
+    auto& st = *L.state;
+    const auto fx = st.getEffects();
+    std::unordered_map<int, int> found;
+    auto visit = [&] (const Effect& f, const Effect& host)
+    {
+        if ((f.type != Harmony && f.type != Vocoder) || ! f.scaleAuto) return;
+        const auto s = (juce::int64) std::llround (host.start * sr), n = (juce::int64) std::llround (juce::jmin (host.length, 20.0) * sr);
+        if (n < (juce::int64) (0.3 * sr)) return;
+        std::vector<float> src ((size_t) n);
+        if (! readSrc (L, s, n, src.data())) return;   // kaynak henüz duyulmadı: sonra denenir
+        const auto h = hashSrc (src) ^ (juce::uint64) n;
+        if (const auto it = L.keyHash.find (f.id); it != L.keyHash.end() && it->second == h) return;
+        L.keyHash[f.id] = h;
+        const int key = harmony::detectScale (harmony::trackPitch (src, sr));
+        if (key >= 0 && key != f.scale) found[f.id] = key;
+    };
+    for (const auto& e : *fx)
+    {
+        visit (e, e);
+        for (const auto& s : e.subs) visit (s, e);
+    }
+    if (found.empty()) return;
+    auto v = *st.getEffects();   // güncel liste üstüne uygula: araya giren kullanıcı düzenlemesi ezilmesin
+    auto apply = [&] (Effect& f) { if (const auto it = found.find (f.id); it != found.end() && f.scaleAuto) f.scale = it->second; };
+    for (auto& e : v) { apply (e); for (auto& s : e.subs) apply (s); }
+    st.setEffectsSilent (std::move (v));
 }
 
 std::shared_ptr<const MadenciProcessor::Prep> MadenciProcessor::renderSwell (Lane& L, const Effect& e, const Key& k, const std::shared_ptr<const Prep>& old)
@@ -953,7 +984,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     else
                     {
                         const int vm = v.aMode ? juce::jlimit (0, 3, juce::roundToInt (autoKnob (e, 5, xa))) : v.pm;
-                        const int sc = v.aScale ? juce::jlimit (0, 24, juce::roundToInt (autoKnob (e, 13, xa))) : e.scale;
+                        const int sc = v.aScale ? juce::jlimit (0, 23, juce::roundToInt (autoKnob (e, 13, xa))) : e.scale;
                         X.voc.process (xin[0], xin[1], s[0], s[1], vm, sc, v.bands);
                     }
                     s[0] *= e.p[1]; s[1] *= e.p[1];
@@ -1041,6 +1072,7 @@ static void writeEffect (juce::XmlElement* x, const Effect& e)
     x->setAttribute ("tail", (double) e.tail);
     x->setAttribute ("rnd", (double) e.rnd);
     x->setAttribute ("scl", e.scale);
+    x->setAttribute ("sauto", e.scaleAuto);
     if (hasWet (e))
     {
         juce::StringArray wv;
@@ -1103,7 +1135,9 @@ static Effect readEffect (const juce::XmlElement& x, int ver)
     e.mode = juce::jlimit (0, 3, x.getIntAttribute ("mode", 0));
     e.tail = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("tail", 0.5));
     e.rnd = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("rnd", 0.3));
-    e.scale = juce::jlimit (0, 24, x.getIntAttribute ("scl", 24));
+    const int scl = x.getIntAttribute ("scl", 24);   // eski projeler: 24 = AUTO
+    e.scaleAuto = x.getBoolAttribute ("sauto", scl >= 24);
+    e.scale = scl >= 24 ? 0 : juce::jlimit (0, 23, scl);
     e.fanSmooth = juce::jlimit (0.f, 300.f, (float) x.getDoubleAttribute ("fsm", 2.0));
     e.reverb = juce::jlimit (0.f, 1.f, (float) x.getDoubleAttribute ("rv", 0.0));
     const auto wv = juce::StringArray::fromTokens (x.getStringAttribute ("wcv"), false);

@@ -100,7 +100,7 @@ namespace harmony
         float h[12] = {}, tot = 0.f;
         for (float f : t.f0)
             if (f > 0.f) { h[(((int) std::lround (69.f + 12.f * std::log2 (f / 440.f))) % 12 + 12) % 12] += 1.f; tot += 1.f; }
-        if (tot < 5.f) return 0;
+        if (tot < 5.f) return -1;   // yeterli perde yok
         float best = -2.f; int bi = 0;
         for (int m = 0; m < 2; ++m)
             for (int k = 0; k < 12; ++k)
@@ -287,7 +287,7 @@ namespace harmony
     }
 
     // src: mono bölge. Çıkış N = src + tailN örnek, stereo: SADECE armoni sesleri. Lead = kuru ses, zaten çıkışta (render'a lead koymak onu ikinci kez ekleyip +6 dB yapıyor, armonileri bastırıyordu).
-    // voices 1..8, scaleIdx 0..23 (24 = otomatik), width / human 0..1 (width: stereo açıklık, human: zamanlama + perde dalgası + vibrato bağımsızlığı).
+    // voices 1..8, scaleIdx 0..23, width / human 0..1 (width: stereo açıklık, human: zamanlama + perde dalgası + vibrato bağımsızlığı).
     inline void render (const std::vector<float>& srcIn, double sr, int voices, int scaleIdx, float width, float human, int tailN,
                         std::vector<float>& oL, std::vector<float>& oR)
     {
@@ -306,7 +306,7 @@ namespace harmony
         const float med = medianF0 (tr);
         int nv = 0; for (float f : tr.f0) if (f > 0.f) ++nv;
         if (med <= 0.f || nv < 5) return;   // perde bulunamadı: armoni yok (lead kuru sesten gelir)
-        if (scaleIdx < 0 || scaleIdx > 23) scaleIdx = detectScale (tr);
+        if (scaleIdx < 0 || scaleIdx > 23) scaleIdx = juce::jmax (0, detectScale (tr));
         const int key = scaleIdx % 12; const bool minor = scaleIdx >= 12;
         const auto marks = pitchMarks (src, sr, tr, med);
 

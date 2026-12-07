@@ -161,6 +161,7 @@ struct Mod
     double a = 0.0, len = 1.0, cyc = 1.0, edge = 0.0;   // cyc: FAN döngüsü (örnek), edge: kenar yumuşatma (döngü oranı)
     bool fan = false, pan = false, lvl = false;
     double fiN = 0.0, foN = 0.0;   // fade-in / fade-out (örnek)
+    double repLen = 0.0, repN = 0.0, repEnd = 0.0;   // Stutter: tekrar aralığı / tekrardaki ses uzunluğu / son tekrarın sonu (örnek). >0: fade her tekrara ayrı uygulanır
     double invCyc = 1.0, invEdge = 0.0, invLen = 1.0, invFi = 0.0, invFo = 0.0;   // bölme yerine çarpma
     bool panCurve = false;         // pan eğrisi yoksa kazanç sabit: make() içinde bir kez hesaplanır
     float pgl = 1.f, pgr = 1.f;
@@ -176,6 +177,13 @@ struct Mod
         m.fan = e.fan; m.pan = hasPan (e) || e.panPos != 0.f; m.lvl = hasLvl (e);
         m.fiN = e.fadeIn * sr; m.foN = e.fadeOut * sr;
         m.panCurve = hasPan (e);
+        if (e.type == Stutter)   // fade pencerenin başına / sonuna değil, stutter'ın ürettiği her tekrara
+        {
+            m.repLen = juce::jmax (1.0, stutterSlice (e.div, bpm) * sr);
+            m.repN = juce::jmax (1.0, juce::jmin (e.length, stutterSlice (e.div, bpm)) * sr);
+            m.repEnd = m.repLen * stutterReps (e, bpm);
+            m.fiN = juce::jmin (m.fiN, m.repN); m.foN = juce::jmin (m.foN, m.repN - m.fiN);
+        }
         m.invFi = m.fiN > 0.0 ? 1.0 / m.fiN : 0.0; m.invFo = m.foN > 0.0 ? 1.0 / m.foN : 0.0; m.invLen = 1.0 / m.len;
         if (m.pan && ! m.panCurve) panGains (e.pan, 0.0, e.panPos, m.pgl, m.pgr);
         m.cyc = juce::jmax (1.0, stutterSlice (e.fanDiv, bpm) * sr);   // 1 döngü = bir nota süresi
@@ -191,11 +199,20 @@ struct Mod
     {
         if (fiN > 0.0 || foN > 0.0)
         {
-            const double x = (double) t - a;
-            float g = 1.f;
-            if (fiN > 0.0) g *= fadeShape ((float) juce::jlimit (0.0, 1.0, x * invFi), e->fadeInC);
-            if (foN > 0.0) g *= fadeShape ((float) juce::jlimit (0.0, 1.0, (len - x) * invFo), e->fadeOutC);
-            s[0] *= g; s[1] *= g;
+            double x = (double) t - a, L = len;
+            bool on = true;
+            if (repLen > 0.0)   // Stutter: tekrar içindeki konum; boşluk / reverb kuyruğu fade'e girmez
+            {
+                on = x >= 0.0 && x < repEnd;
+                x = std::fmod (x, repLen); L = repN;
+            }
+            if (on)
+            {
+                float g = 1.f;
+                if (fiN > 0.0) g *= fadeShape ((float) juce::jlimit (0.0, 1.0, x * invFi), e->fadeInC);
+                if (foN > 0.0) g *= fadeShape ((float) juce::jlimit (0.0, 1.0, (L - x) * invFo), e->fadeOutC);
+                s[0] *= g; s[1] *= g;
+            }
         }
         if (fan)
         {
@@ -325,6 +342,7 @@ private:
         std::atomic<int> refreshTick { 0 };
         std::atomic<juce::int64> head { -1 }, runStartA { 0 };   // ring: son yazılan ham örnek / bu oynatmanın ilk örneği (worker ring'i buna göre okur)
         int lastTick = 0, lastScan = 0;
+        std::unordered_map<int, juce::uint64> keyHash;   // detectKeys: efekt id -> son çözümlenen kaynağın özeti (worker)
         // Zaman indeksi: efekt listesi ana efekt + alt efektlerinden oluşan gruplara bölünür, her grubun etkili olabileceği [lo, hi) örnek aralığı tutulur.
         // Blokta yalnızca o bloğun aralığına değen gruplar taranır (liste / bpm / sr değişince yeniden kurulur).
         // İndeks worker'da kurulur (buildFxIndex), swLock'taki hazırlıklar gibi yayınlanır; audio thread yalnızca okur.
@@ -373,6 +391,7 @@ private:
     void resetDsp();
     void work (juce::Thread&);
     void refreshPreps (Lane&);
+    void detectKeys (Lane&);
     void publishFxIndex (Lane&);
     bool readSrc (Lane&, juce::int64 s, juce::int64 n, float* dst);   // ring'den mono kaynak (worker)
     std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
