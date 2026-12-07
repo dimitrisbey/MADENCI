@@ -287,6 +287,17 @@ private:
     struct Live { const Effect* e; Mod mod; juce::int64 a, b, d = 0, sa = 0, sn = 0; int reps = 0; juce::int64 s0 = 0, s1 = 0; float g[8] = {}; float ratio = 1.f; bool pp = false;
                   bool aPitch = false, aReps = false, aPP = false, aDark = false; float rel = 0.f; int gi = -1; bool sub = false; bool aMode = false; int pm = 0; bool aScale = false; int bands = 16; };   // aMode: Telefon modunun otomasyonu var, pm: Telefon modu. sub: alt efekt, kuru ses yerine grubun sesini (Grp::g) işler   // a*: o kontrolün otomasyonu var (örnek başına hesaplanır). rel: Tape Stop geri açılma (ms)   // bu blokta çalabilecek Kalın Ses / Tape Stop / Fan / Delay / Telefon (a..b örnek aralığı). Delay: d aralık, sa / sn kaynak bölge, reps yankı sayısı
 
+    struct FxGroup { size_t first, last; juce::int64 lo, hi; };
+    struct FxIndex
+    {
+        std::shared_ptr<const std::vector<Effect>> fx;   // indeksin kurulduğu liste (adres yeniden kullanımına karşı referans tutulur)
+        double bpm = -1.0, sr = 0.0;
+        bool ok = false;                                 // false: grup sayısı kapasiteyi aştı, tam tarama
+        std::vector<FxGroup> g;
+        std::vector<int> byLo;                           // grup numaraları lo'ya göre sıralı
+        std::vector<juce::int64> maxHi;                  // byLo sırasında hi'nin kümülatif en büyüğü
+    };
+
     // Bir lane = bir ses kaynağı + kendi efektleri. Lane 0: ana giriş. Lane 1..kAux: bus'a bağlı her kanalın ayrı girişi
     // (sidechain). Ek lane'lerin efektleri ana çıkışa EKLENİR (reverse reverb / stutter / kalın ses zaten toplamsal).
     struct Lane
@@ -316,15 +327,13 @@ private:
         int lastTick = 0, lastScan = 0;
         // Zaman indeksi: efekt listesi ana efekt + alt efektlerinden oluşan gruplara bölünür, her grubun etkili olabileceği [lo, hi) örnek aralığı tutulur.
         // Blokta yalnızca o bloğun aralığına değen gruplar taranır (liste / bpm / sr değişince yeniden kurulur).
-        struct FxGroup { size_t first, last; juce::int64 lo, hi; };
-        std::vector<FxGroup> gIdx;
-        std::vector<int> byLo, cand;            // byLo: grup numaraları lo'ya göre sıralı, cand: bu blokta taranacak gruplar (liste sırasıyla)
-        std::vector<juce::int64> maxHi;         // byLo sırasında hi'nin kümülatif en büyüğü
+        // İndeks worker'da kurulur (buildFxIndex), swLock'taki hazırlıklar gibi yayınlanır; audio thread yalnızca okur.
+        std::vector<int> cand;                  // bu blokta taranacak gruplar (liste sırasıyla), kapasitesi önceden ayrılır
+        juce::SpinLock idxLock;
+        std::shared_ptr<const FxIndex> idxPub, idxCur;   // idxCur: audio thread'in kullandığı
+        std::vector<std::shared_ptr<const FxIndex>> idxRetired;   // worker: audio thread bırakana kadar son referans burada kalır
         juce::SpinLock fxLock;
         std::vector<std::shared_ptr<const std::vector<Effect>>> fxRetired;   // eski efekt listelerinin son referansı audio thread'de düşmesin (worker boşaltır)
-        std::shared_ptr<const std::vector<Effect>> idxFx;   // indeksin kurulduğu liste (adres yeniden kullanımına karşı referans tutulur)
-        double idxBpm = -1.0, idxSr = 0.0;
-        bool idxOk = false;                     // false: grup sayısı kapasiteyi aştı, tam tarama
         juce::int64 curBucket = -1;
         float curPeak = 0.f;
         bool curPartial = false;   // dilim ortasında başlayan (başı duyulmadı) dilim: sessizlik sayılmaz
@@ -339,6 +348,8 @@ private:
     juce::int64 srI = 44100, expectedPos = 0, internalPos = 0, runStart = 0;
     juce::int64 Ld = 0;   // bildirilen gecikme (örnek) = kLookSec
     bool hasExpected = false, hostNamed = false;
+    std::atomic<bool> ringsReady { false };   // ring / DSP buffer'lar ayrıldı (master'da ayrılmaz)
+    void allocDsp();
     std::atomic<bool> isMaster { false };   // master bus'a atıldı: yok sayılır
     int clickLeft = 0, clickLen = 1;
     std::uint32_t napSeed = 2463534242u;
@@ -346,20 +357,23 @@ private:
     juce::CriticalSection workLock;                         // sr / önbellek: worker ile prepareToPlay / setState arasında
     std::atomic<juce::uint32> lastPlayMs { 0 };
     std::atomic<juce::int64> playPos { 0 };
+    juce::int64 notifiedChunk = -1;   // audio thread: worker'ı en son uyandırdığı chunk
     Worker worker { *this };
 
     Key keyOf (const Effect&, double bpm) const;
     struct LiveSpan { juce::int64 a, b, dd = 0, sa = 0, sn = 0; int rr = 0; };
     LiveSpan liveSpan (const Effect&, bool sub, juce::int64 ca, juce::int64 cb, double bpm) const;   // canlı efektin aktif aralığı (processBlock + indeks ortak)
     static constexpr size_t kFxIdxCap = 4096;
-    void ensureFxIndex (Lane&, double bpm);
-    void queryFx (Lane&, juce::int64 qs, juce::int64 qe);   // [qs, qe) aralığına değen grupları L.cand'e (liste sırasıyla) yazar
+    std::shared_ptr<const FxIndex> buildFxIndex (const std::shared_ptr<const std::vector<Effect>>&, double bpm);   // worker
+    void queryFx (Lane&, const FxIndex&, juce::int64 qs, juce::int64 qe);   // [qs, qe) aralığına değen grupları L.cand'e (liste sırasıyla) yazar
+    bool useFxIndex (const Lane& L, double bpm) const { return L.idxCur != nullptr && L.idxCur->ok && L.idxCur->fx == L.fx && L.idxCur->bpm == bpm && L.idxCur->sr == sr; }   // değilse tam tarama (indeks henüz gelmedi / eski)
     int stutterTail (const Key&) const;
     juce::int64 prepBefore (const Key&) const;   // hazırlığın efekt başlangıcından önce çaldığı süre (örnek)
     juce::int64 prepAfter (const Key&) const;    // başlangıçtan sonra çaldığı süre (örnek)
     void resetDsp();
     void work (juce::Thread&);
     void refreshPreps (Lane&);
+    void publishFxIndex (Lane&);
     bool readSrc (Lane&, juce::int64 s, juce::int64 n, float* dst);   // ring'den mono kaynak (worker)
     std::shared_ptr<const Prep> renderSwell (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);
     std::shared_ptr<const Prep> renderStutter (Lane&, const Effect&, const Key&, const std::shared_ptr<const Prep>& old);

@@ -379,21 +379,36 @@ struct TrackState : std::enable_shared_from_this<TrackState>
         for (int i = 0; i < kBuckets; ++i) peaks[(size_t) i].store (-1.0f);   // -1 = henüz duyulmadı
         for (int i = 0; i < kChunks; ++i) audio[(size_t) i].store (nullptr);
     }
-    ~TrackState() { for (int i = 0; i < kChunks; ++i) delete audio[(size_t) i].exchange (nullptr); }
+    ~TrackState() { for (int i = 0; i < kChunks; ++i) delete audio[(size_t) i].exchange (nullptr); for (auto& s : spare) delete s.exchange (nullptr); }
 
-    Chunk* chunk (juce::int64 ci, bool create)
+    // Audio thread (rt) asla new / delete yapmaz: worker'ın önceden hazırladığı yedek parçayı takar, yedeği tüketince worker'ı uyandırır.
+    // Yedek de yoksa (worker yetişemedi) o örnekler yakalanmaz; sayfa 'dolu' sayılmaz, bir sonraki çalışta yazılır.
+    std::atomic<Chunk*> spare[2] {};
+    Chunk* takeSpare()
+    {
+        for (auto& s : spare) if (auto* c = s.exchange (nullptr)) { if (auto* w = wake.load()) w->notify(); return c; }
+        return nullptr;
+    }
+    void fillSpares()   // worker
+    {
+        for (auto& s : spare) if (s.load() == nullptr) { auto* n = new Chunk(); Chunk* z = nullptr; if (! s.compare_exchange_strong (z, n)) delete n; }
+    }
+    Chunk* chunk (juce::int64 ci, bool create, bool rt = false)
     {
         if (ci < 0 || ci >= kChunks) return nullptr;
         auto* c = audio[(size_t) ci].load (std::memory_order_acquire);
         if (c != nullptr || ! create) return c;
-        auto* n = new Chunk();   // shortcut: çoğu zaman worker önceden ayırır; seek sonrası audio thread'de ayırabilir, glitch olursa worker'a taşı
+        auto* n = rt ? takeSpare() : new Chunk();
+        if (n == nullptr) return nullptr;
         if (audio[(size_t) ci].compare_exchange_strong (c, n, std::memory_order_acq_rel)) return n;
-        delete n;
+        if (! rt) { delete n; return c; }
+        for (auto& s : spare) { Chunk* z = nullptr; if (s.compare_exchange_strong (z, n)) return c; }   // yarışı worker kazandı: yedek geri
+        delete n;   // shortcut: worker aynı anda yedeği de yenilediyse (nanosaniyelik pencere) audio thread'de bir kez free; yedek sayısını artırarak kaldırılır
         return c;
     }
     void putAudio (juce::int64 pos, float x)   // audio thread
     {
-        if (auto* c = chunk (pos >> kChunkBits, true))
+        if (auto* c = chunk (pos >> kChunkBits, true, true))
             c->d[pos & (kChunk - 1)] = (std::int16_t) juce::roundToInt (juce::jlimit (-1.f, 1.f, x) * 32767.f);
     }
     void markPage (juce::int64 lastSample)   // audio thread: sayfanın son örneği, sayfa baştan sona aynı oynatmada yazıldı

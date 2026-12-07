@@ -1,5 +1,8 @@
 #include <limits>
 #include <algorithm>
+#include <utility>
+#include <unordered_map>
+#include <unordered_set>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "History.h"
@@ -102,8 +105,8 @@ MadenciProcessor::MadenciProcessor()
         L.plays.reserve (256);
         L.live.reserve (256);
         L.grp.reserve (256);
-        L.fxRetired.reserve (16);
-        L.gIdx.reserve (kFxIdxCap); L.byLo.reserve (kFxIdxCap); L.cand.reserve (kFxIdxCap); L.maxHi.reserve (kFxIdxCap);
+        L.fxRetired.reserve (16); L.idxRetired.reserve (16);
+        L.cand.reserve (kFxIdxCap);
         if (i == 0) { L.state = state; L.active = true; }
         else
         {
@@ -146,8 +149,19 @@ void MadenciProcessor::prepareToPlay (double sampleRate, int)
         for (auto& L : lanes) L->state->setAudioRate (sr);
     }
     clickLen = (int) (0.006 * sr);
-    for (auto& L : lanes) { for (auto& p : L->ps) p.buf.assign (16384, 0.f); for (auto& p : L->sps) p.buf.assign (16384, 0.f); }
     Ld = 0;   // gecikme yok: Play'e basınca ses hemen gelir. Swell / stutter kaynağı önbellekten (duyulmuş ses) okunur
+    setLatencySamples (0);
+    hasExpected = false;
+    ringsReady = false;   // Controller Mode: master instance ring / DSP buffer ayırmaz
+    if (! isMaster.load()) allocDsp();
+    worker.notify();   // sr değişti: anahtarlar (örnek konumları) yeniden hesaplanır
+}
+
+// Ring + DSP buffer'ları ayırır (master değilken: prepareToPlay, ya da master'dan çıkınca worker). Bitince audio thread tam işlemeye geçer.
+void MadenciProcessor::allocDsp()
+{
+    const juce::ScopedLock wl (workLock);
+    for (auto& L : lanes) { for (auto& p : L->ps) p.buf.assign (16384, 0.f); for (auto& p : L->sps) p.buf.assign (16384, 0.f); }
     const int rs = juce::nextPowerOfTwo ((int) ((kLookSec + 8.5) * sr));   // Tape Stop en çok 1.5 sn, Delay en çok 7 sn geriden okur, swell / stutter kaynağı kLookSec ileride
     {
         const juce::ScopedLock l (workLock);   // worker ring'i okurken yeniden ayrılmasın
@@ -165,9 +179,8 @@ void MadenciProcessor::prepareToPlay (double sampleRate, int)
             for (auto& X : L->xfx) { X.brn[c].prepare (sr); X.wid.prepare (sr); X.voc.prepare (sr); }
             L->dk1[c].set (false, 800.0, sr); L->dk2[c].set (false, 800.0, sr); L->sdk1[c].set (false, 800.0, sr); L->sdk2[c].set (false, 800.0, sr);
         }
-    setLatencySamples (0);
     resetDsp();
-    hasExpected = false;
+    ringsReady.store (true, std::memory_order_release);
 }
 
 void MadenciProcessor::resetDsp()
@@ -216,24 +229,24 @@ MadenciProcessor::LiveSpan MadenciProcessor::liveSpan (const Effect& e, bool sub
     return s;
 }
 
-// Zaman indeksi: processBlock'taki tarama ile aynı ca / cb zincirini kurar, ama kapasite / mute gibi bloğa bağlı kısıtları yok sayar (aralık geniş olur, asla dar olmaz).
-void MadenciProcessor::ensureFxIndex (Lane& L, double bpm)
+// Zaman indeksi (worker'da kurulur): processBlock'taki tarama ile aynı ca / cb zincirini kurar, ama kapasite / mute gibi bloğa bağlı kısıtları yok sayar (aralık geniş olur, asla dar olmaz).
+std::shared_ptr<const MadenciProcessor::FxIndex> MadenciProcessor::buildFxIndex (const std::shared_ptr<const std::vector<Effect>>& fx, double bpm)
 {
-    if (L.idxFx == L.fx && L.idxBpm == bpm && L.idxSr == sr) return;
-    L.idxFx = L.fx; L.idxBpm = bpm; L.idxSr = sr; L.idxOk = false;
-    L.gIdx.clear(); L.byLo.clear(); L.maxHi.clear();
-    const auto& v = *L.fx;
+    auto ix = std::make_shared<FxIndex>();
+    ix->fx = fx; ix->bpm = bpm; ix->sr = sr;
+    auto& g = ix->g;
+    const auto& v = *fx;
     juce::int64 ca = 0, cb = 0;
     for (size_t fi = 0; fi < v.size(); ++fi)
     {
         const auto& e = v[fi];
         const bool sub = e.parent != 0;
-        if (! sub || L.gIdx.empty())
+        if (! sub || g.empty())
         {
-            if (L.gIdx.size() >= kFxIdxCap) return;   // sığmadı: idxOk = false, tam tarama
-            L.gIdx.push_back ({ fi, fi, std::numeric_limits<juce::int64>::max(), std::numeric_limits<juce::int64>::min() });
+            if (g.size() >= kFxIdxCap) return ix;   // sığmadı: ok = false, audio thread tam tarama yapar (cand kapasitesi sabit)
+            g.push_back ({ fi, fi, std::numeric_limits<juce::int64>::max(), std::numeric_limits<juce::int64>::min() });
         }
-        auto& G = L.gIdx.back();
+        auto& G = g.back();
         G.last = fi + 1;
         auto span = [&G] (juce::int64 x, juce::int64 y) { G.lo = juce::jmin (G.lo, juce::jmin (x, y)); G.hi = juce::jmax (G.hi, juce::jmax (x, y) + 1); };
         if (! isPrepType (e.type))
@@ -250,20 +263,21 @@ void MadenciProcessor::ensureFxIndex (Lane& L, double bpm)
         span (lo, juce::jmax (hi, k.s + k.n + prepAfter (k)));   // prep penceresi + kaynak bitişi (endsHere) + NRT penceresi
         span (k.s, k.s + k.n);
     }
-    for (int i = 0; i < (int) L.gIdx.size(); ++i) L.byLo.push_back (i);
-    std::sort (L.byLo.begin(), L.byLo.end(), [&L] (int x, int y) { return L.gIdx[(size_t) x].lo < L.gIdx[(size_t) y].lo; });
+    for (int i = 0; i < (int) g.size(); ++i) ix->byLo.push_back (i);
+    std::sort (ix->byLo.begin(), ix->byLo.end(), [&g] (int x, int y) { return g[(size_t) x].lo < g[(size_t) y].lo; });
     juce::int64 m = std::numeric_limits<juce::int64>::min();
-    for (int gi : L.byLo) { m = juce::jmax (m, L.gIdx[(size_t) gi].hi); L.maxHi.push_back (m); }
-    L.idxOk = true;
+    for (int gi : ix->byLo) { m = juce::jmax (m, g[(size_t) gi].hi); ix->maxHi.push_back (m); }
+    ix->ok = true;
+    return ix;
 }
 
-void MadenciProcessor::queryFx (Lane& L, juce::int64 qs, juce::int64 qe)
+void MadenciProcessor::queryFx (Lane& L, const FxIndex& ix, juce::int64 qs, juce::int64 qe)
 {
     L.cand.clear();
-    int lo = 0, hi = (int) L.byLo.size();   // lo < qe olan ilk grup sayısı
-    while (lo < hi) { const int mid = (lo + hi) / 2; if (L.gIdx[(size_t) L.byLo[(size_t) mid]].lo < qe) lo = mid + 1; else hi = mid; }
-    for (int i = lo - 1; i >= 0 && L.maxHi[(size_t) i] > qs; --i)
-        if (L.gIdx[(size_t) L.byLo[(size_t) i]].hi > qs) L.cand.push_back (L.byLo[(size_t) i]);
+    int lo = 0, hi = (int) ix.byLo.size();   // lo < qe olan ilk grup sayısı
+    while (lo < hi) { const int mid = (lo + hi) / 2; if (ix.g[(size_t) ix.byLo[(size_t) mid]].lo < qe) lo = mid + 1; else hi = mid; }
+    for (int i = lo - 1; i >= 0 && ix.maxHi[(size_t) i] > qs; --i)
+        if (ix.g[(size_t) ix.byLo[(size_t) i]].hi > qs && L.cand.size() < L.cand.capacity()) L.cand.push_back (ix.byLo[(size_t) i]);   // grup sayısı <= kFxIdxCap = kapasite; koruma yine de
     std::sort (L.cand.begin(), L.cand.end());   // işlem sırası liste sırası kalsın
 }
 
@@ -271,10 +285,12 @@ void MadenciProcessor::work (juce::Thread& t)
 {
     while (! t.threadShouldExit())
     {
+        if (isMaster.load()) { t.wait (-1); continue; }   // Controller Mode: hazırlık / önbellek işi yok, notify() (master'dan çıkış) uyandırır
+        if (! ringsReady.load()) allocDsp();
         {
             const juce::ScopedLock l (workLock);
             for (auto& L : lanes) { const juce::SpinLock::ScopedLockType fl (L->fxLock); L->fxRetired.clear(); }   // audio thread'in bıraktığı eski listeler burada düşer
-            for (auto& L : lanes) if (L->active) refreshPreps (*L);
+            for (auto& L : lanes) if (L->active) { L->state->fillSpares(); refreshPreps (*L); publishFxIndex (*L); }
             const auto now = juce::Time::getMillisecondCounter();
             if (now - lastPlayMs.load() < 500)   // çalarken önümüzdeki parçaları önceden ayır: audio thread'de new olmasın
             {
@@ -285,8 +301,27 @@ void MadenciProcessor::work (juce::Thread& t)
             else if (now - lastPlayMs.load() > 2000)
                 for (auto& L : lanes) if (L->state->dirty.load()) saveCache (*L->state);
         }
-        t.wait (juce::Time::getMillisecondCounter() - lastPlayMs.load() < 3000 ? 8 : 100);   // idle: efekt/BPM/state değişimi notify() ile uyandırır
+        // Olay güdümlü: efekt / BPM / state / seek / chunk sınırı / eksik hazırlık / blok sonu notify() ile uyandırır.
+        // Zamanlı uyanma yalnızca (1) çalarken 250 ms güvenlik ağı (yakalama bitince 'hazır' bayrağı), (2) durduktan 2 sn sonra bir kez saveCache içindir.
+        const auto since = juce::Time::getMillisecondCounter() - lastPlayMs.load();
+        t.wait (since < 500 ? 250 : since <= 2000 ? (int) (2010 - since) : -1);
     }
+}
+
+// Efekt listesi / BPM / sr değiştiyse indeksi worker'da yeniden kurar ve audio thread'e yayınlar. Eski indeksin son referansı burada düşer.
+void MadenciProcessor::publishFxIndex (Lane& L)
+{
+    const auto fx = L.state->getFlat();
+    const double bpm = effBpm (lanes[0]->state->hostBpm.load());   // audio thread da lane 0'ınkini kullanır
+    if (L.idxPub == nullptr || L.idxPub->fx != fx || L.idxPub->bpm != bpm || L.idxPub->sr != sr)
+    {
+        auto ix = buildFxIndex (fx, bpm);
+        std::shared_ptr<const FxIndex> old;
+        { const juce::SpinLock::ScopedLockType l (L.idxLock); old = std::exchange (L.idxPub, ix); }
+        if (old != nullptr) L.idxRetired.push_back (std::move (old));
+    }
+    // audio thread'in hâlâ tuttuğu (use_count > 1) indeks kalır; yalnızca bizde kalanlar burada düşer
+    L.idxRetired.erase (std::remove_if (L.idxRetired.begin(), L.idxRetired.end(), [] (const auto& r) { return r.use_count() == 1; }), L.idxRetired.end());
 }
 
 // Efektleri hazır olanlarla karşılaştırır. Kaynak tam yakalandıysa (sayfa sayfa) ve hazırlık eskiyse (konum / uzunluk / oda / not / tekrar / BPM değişti
@@ -304,6 +339,10 @@ void MadenciProcessor::refreshPreps (Lane& L)
     L.lastTick = tick; L.lastScan = scanTick;
     const double bpm = effBpm (st.hostBpm.load());
 
+    std::unordered_map<int, std::shared_ptr<const Prep>> byId;   // id indeksi: eski hazırlık araması O(1)
+    byId.reserve (cur->size());
+    for (const auto& w : *cur) byId[w->id] = w;
+    std::unordered_set<int> nextIds;
     PrepSet next;
     bool changed = false;
     for (const auto& e : *effects)
@@ -311,15 +350,15 @@ void MadenciProcessor::refreshPreps (Lane& L)
         if (! isPrepType (e.type)) continue;
         const auto k = keyOf (e, bpm);
         std::shared_ptr<const Prep> p;
-        for (const auto& w : *cur) if (w->id == e.id) p = w;
+        if (const auto it = byId.find (e.id); it != byId.end()) p = it->second;
         // Kaynak ring'de varsa (ileri bakış: host sesi kLookSec önden verir) efekt koyulduğu / değiştirildiği anda render edilir. Tarama yok.
         if ((p == nullptr || ! (p->key == k) || force) && k.n > 0)
             if (auto n = e.type == ReverseReverb ? renderSwell (L, e, k, p) : e.type == Harmony ? renderHarmony (L, e, k, p) : renderStutter (L, e, k, p)) { if (n != p) changed = true; p = n; }
-        if (p != nullptr) next.push_back (p);
+        if (p != nullptr) { next.push_back (p); nextIds.insert (p->id); }
         st.setReady (e.id, p != nullptr && p->key == k);   // soluk = kaynak henüz hiç duyulmadı
     }
     for (const auto& w : *cur)   // silinen efektler
-        if (std::none_of (next.begin(), next.end(), [&] (const auto& n) { return n->id == w->id; }))
+        if (nextIds.count (w->id) == 0)
         {
             st.setReady (w->id, false);
             changed = true;
@@ -332,7 +371,8 @@ void MadenciProcessor::refreshPreps (Lane& L)
         L.swPub = pub;
     }
     L.retired.push_back (cur);
-    if (L.retired.size() > 4) L.retired.erase (L.retired.begin());
+    // audio thread (swCur) hâlâ tutuyorsa kalır: son referansın audio thread'de düşmesi (free) engellenir. Yalnızca bizde kalanlar düşer
+    L.retired.erase (std::remove_if (L.retired.begin(), L.retired.end(), [] (const auto& r) { return r.use_count() == 1; }), L.retired.end());
 }
 
 // Reverse reverb: bölgenin ilk T örneğini ters çevir -> reverb -> tekrar ters çevir.
@@ -481,8 +521,9 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples(), mainCh = getChannelCountOfBus (false, 0);
-    if (isMaster.load())   // master bus: ses aynen geçer, ama bu instance'ın penceresi (çizgi, tarama, Play / Locate beklemesi) transport'u görsün
+    if (isMaster.load() || ! ringsReady.load (std::memory_order_acquire))   // master bus (Controller Mode; ring yok, worker uyur): ses aynen geçer, ama bu instance'ın penceresi (çizgi, tarama, Play / Locate beklemesi) transport'u görsün
     {
+        hasExpected = false;   // master'dan çıkınca ilk blok seek gibi başlar (resetDsp + runStart)
         const auto ms = juce::Time::getMillisecondCounter();
         state->blockMs = ms;
         if (auto* ph = getPlayHead())
@@ -524,7 +565,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             L.nCh = getChannelCountOfBus (true, i);
             L.firstCh = L.nCh > 0 ? getChannelIndexInProcessBlockBuffer (true, i, 0) : 0;
-            L.active = L.nCh > 0;
+            if ((L.nCh > 0) != L.active.load()) { L.active = L.nCh > 0; worker.notify(); }   // yeni lane: worker yedek chunk + indeks hazırlasın
             L.state->hidden = L.nCh <= 0;
         }
         if (! L.active) continue;
@@ -533,13 +574,14 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             // Yeni liste geldiyse eskisi (ve indeks referansı) free edilmek yerine worker'a bırakılır; kilit / yer yoksa bu blokta eskisiyle devam
             const juce::SpinLock::ScopedTryLockType fl (L.fxLock);
             std::shared_ptr<const std::vector<Effect>> nf;
-            if (fl.isLocked() && L.fxRetired.size() + 2 <= L.fxRetired.capacity() && L.state->tryGetFlat (nf) && nf != L.fx)
+            if (fl.isLocked() && L.fxRetired.size() + 1 <= L.fxRetired.capacity() && L.state->tryGetFlat (nf) && nf != L.fx)
             {
-                L.fxRetired.push_back (std::move (L.fx)); L.fxRetired.push_back (std::move (L.idxFx));
+                L.fxRetired.push_back (std::move (L.fx));
                 L.fx = std::move (nf);
             }
         }
         { const juce::SpinLock::ScopedTryLockType l (L.swLock); if (l.isLocked()) L.swCur = L.swPub; }
+        { const juce::SpinLock::ScopedTryLockType l (L.idxLock); if (l.isLocked()) L.idxCur = L.idxPub; }
     }
 
     bool playing = true, havePos = false;
@@ -573,6 +615,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     expectedPos = pos + n;
     hasExpected = true;
     playPos = pos;
+    if (const auto ci = pos >> TrackState::kChunkBits; ci != notifiedChunk) { notifiedChunk = ci; worker.notify(); }   // yeni chunk: worker önümüzdekileri ayırır
     const double wall = juce::Time::getMillisecondCounterHiRes() * 0.001;
     const double bpm = effBpm (lanes[0]->state->hostBpm.load());
     const bool calib = lanes[0]->state->calib.load();
@@ -600,8 +643,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     if (! ok && L.state->captured (k.s, k.n)) miss = true;
                 }
             };
-            ensureFxIndex (L, bpm);
-            if (L.idxOk) { queryFx (L, pos, pos + n + srI); for (int gi : L.cand) scan (L.gIdx[(size_t) gi].first, L.gIdx[(size_t) gi].last); }
+            if (useFxIndex (L, bpm)) { const auto& ix = *L.idxCur; queryFx (L, ix, pos, pos + n + srI); for (int gi : L.cand) scan (ix.g[(size_t) gi].first, ix.g[(size_t) gi].last); }
             else scan (0, L.fx->size());
         }
         if (miss)
@@ -703,8 +745,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         }
         };
         const auto qs = juce::jmin (opos, pos), qe = juce::jmax (opos, pos) + n;   // pencere / bitiş (endsHere, ham konum) kontrollerinin ikisini de kapsar
-        ensureFxIndex (L, bpm);
-        if (L.idxOk) { queryFx (L, qs, qe); for (int gi : L.cand) scanRange (L.gIdx[(size_t) gi].first, L.gIdx[(size_t) gi].last); }
+        if (useFxIndex (L, bpm)) { const auto& ix = *L.idxCur; queryFx (L, ix, qs, qe); for (int gi : L.cand) scanRange (ix.g[(size_t) gi].first, ix.g[(size_t) gi].last); }
         else scanRange (0, fxv.size());
 
         juce::int64 bk = 0, bkNext = 0;   // bucket ve bir sonrakinin ilk örneği: tin >= bkNext olunca yeniden hesapla
@@ -944,7 +985,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (o1 != nullptr) o1[i] += add[1];
         }
         L.head.store (pos + n - 1);   // worker: ring bu konuma kadar yazıldı
-        if (endsHere) ++L.refreshTick;
+        if (endsHere) { ++L.refreshTick; worker.notify(); }
         if (needRender) worker.notify();
     }
 
@@ -962,7 +1003,7 @@ void MadenciProcessor::updateTrackProperties (const TrackProperties& p)
         static const char* const names[] = { "master", "main", "master bus", "masterbus", "main bus", "main out", "main output", "stereo out", "stereo output", "mix bus", "mixbus", "ana çıkış", "ana cikis" };
         const auto nm = p.name->trim().toLowerCase();
         const bool master = std::any_of (std::begin (names), std::end (names), [&] (const char* n) { return nm == juce::String::fromUTF8 (n); });
-        isMaster = master;
+        if (isMaster.exchange (master) && ! master) worker.notify();   // master'dan çıkış: worker ring'leri ayırır
         state->hidden = master;
     }
 }
