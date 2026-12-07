@@ -314,6 +314,17 @@ private:
         std::atomic<int> refreshTick { 0 };
         std::atomic<juce::int64> head { -1 }, runStartA { 0 };   // ring: son yazılan ham örnek / bu oynatmanın ilk örneği (worker ring'i buna göre okur)
         int lastTick = 0, lastScan = 0;
+        // Zaman indeksi: efekt listesi ana efekt + alt efektlerinden oluşan gruplara bölünür, her grubun etkili olabileceği [lo, hi) örnek aralığı tutulur.
+        // Blokta yalnızca o bloğun aralığına değen gruplar taranır (liste / bpm / sr değişince yeniden kurulur).
+        struct FxGroup { size_t first, last; juce::int64 lo, hi; };
+        std::vector<FxGroup> gIdx;
+        std::vector<int> byLo, cand;            // byLo: grup numaraları lo'ya göre sıralı, cand: bu blokta taranacak gruplar (liste sırasıyla)
+        std::vector<juce::int64> maxHi;         // byLo sırasında hi'nin kümülatif en büyüğü
+        juce::SpinLock fxLock;
+        std::vector<std::shared_ptr<const std::vector<Effect>>> fxRetired;   // eski efekt listelerinin son referansı audio thread'de düşmesin (worker boşaltır)
+        std::shared_ptr<const std::vector<Effect>> idxFx;   // indeksin kurulduğu liste (adres yeniden kullanımına karşı referans tutulur)
+        double idxBpm = -1.0, idxSr = 0.0;
+        bool idxOk = false;                     // false: grup sayısı kapasiteyi aştı, tam tarama
         juce::int64 curBucket = -1;
         float curPeak = 0.f;
         bool curPartial = false;   // dilim ortasında başlayan (başı duyulmadı) dilim: sessizlik sayılmaz
@@ -338,6 +349,11 @@ private:
     Worker worker { *this };
 
     Key keyOf (const Effect&, double bpm) const;
+    struct LiveSpan { juce::int64 a, b, dd = 0, sa = 0, sn = 0; int rr = 0; };
+    LiveSpan liveSpan (const Effect&, bool sub, juce::int64 ca, juce::int64 cb, double bpm) const;   // canlı efektin aktif aralığı (processBlock + indeks ortak)
+    static constexpr size_t kFxIdxCap = 4096;
+    void ensureFxIndex (Lane&, double bpm);
+    void queryFx (Lane&, juce::int64 qs, juce::int64 qe);   // [qs, qe) aralığına değen grupları L.cand'e (liste sırasıyla) yazar
     int stutterTail (const Key&) const;
     juce::int64 prepBefore (const Key&) const;   // hazırlığın efekt başlangıcından önce çaldığı süre (örnek)
     juce::int64 prepAfter (const Key&) const;    // başlangıçtan sonra çaldığı süre (örnek)

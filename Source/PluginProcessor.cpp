@@ -1,3 +1,5 @@
+#include <limits>
+#include <algorithm>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "History.h"
@@ -100,6 +102,8 @@ MadenciProcessor::MadenciProcessor()
         L.plays.reserve (256);
         L.live.reserve (256);
         L.grp.reserve (256);
+        L.fxRetired.reserve (16);
+        L.gIdx.reserve (kFxIdxCap); L.byLo.reserve (kFxIdxCap); L.cand.reserve (kFxIdxCap); L.maxHi.reserve (kFxIdxCap);
         if (i == 0) { L.state = state; L.active = true; }
         else
         {
@@ -197,12 +201,79 @@ MadenciProcessor::Key MadenciProcessor::keyOf (const Effect& e, double bpm) cons
     return k;
 }
 
+MadenciProcessor::LiveSpan MadenciProcessor::liveSpan (const Effect& e, bool sub, juce::int64 ca, juce::int64 cb, double bpm) const
+{
+    LiveSpan s;
+    s.b = sub ? cb : (juce::int64) std::llround ((e.start + e.length) * sr);
+    s.a = sub ? ca : (juce::int64) std::llround (e.start * sr);
+    if (e.type == TapeStop) s.a = juce::jmin (s.b - (juce::int64) (0.02 * sr), sub ? ca + (juce::int64) std::llround (autoKnob (e, 0, 0.0) * 0.001 * sr) : (juce::int64) std::llround ((e.start + autoKnob (e, 0, 0.0) * 0.001) * sr));   // yavaşlama bölgenin başından p[0] ms sonra başlar (eğrinin başlangıç değeri)
+    if (e.type == Delay)   // aktif aralık: ilk yankının başından son yankının bitişine
+    {
+        s.dd = juce::jmax<juce::int64> (1, (juce::int64) std::llround (stutterSlice (e.div, bpm) * sr));
+        s.rr = delayReps (e, bpm); s.sa = s.a; s.sn = s.b - s.a;
+        s.a += s.dd; s.b += s.dd * s.rr;
+    }
+    return s;
+}
+
+// Zaman indeksi: processBlock'taki tarama ile aynı ca / cb zincirini kurar, ama kapasite / mute gibi bloğa bağlı kısıtları yok sayar (aralık geniş olur, asla dar olmaz).
+void MadenciProcessor::ensureFxIndex (Lane& L, double bpm)
+{
+    if (L.idxFx == L.fx && L.idxBpm == bpm && L.idxSr == sr) return;
+    L.idxFx = L.fx; L.idxBpm = bpm; L.idxSr = sr; L.idxOk = false;
+    L.gIdx.clear(); L.byLo.clear(); L.maxHi.clear();
+    const auto& v = *L.fx;
+    juce::int64 ca = 0, cb = 0;
+    for (size_t fi = 0; fi < v.size(); ++fi)
+    {
+        const auto& e = v[fi];
+        const bool sub = e.parent != 0;
+        if (! sub || L.gIdx.empty())
+        {
+            if (L.gIdx.size() >= kFxIdxCap) return;   // sığmadı: idxOk = false, tam tarama
+            L.gIdx.push_back ({ fi, fi, std::numeric_limits<juce::int64>::max(), std::numeric_limits<juce::int64>::min() });
+        }
+        auto& G = L.gIdx.back();
+        G.last = fi + 1;
+        auto span = [&G] (juce::int64 x, juce::int64 y) { G.lo = juce::jmin (G.lo, juce::jmin (x, y)); G.hi = juce::jmax (G.hi, juce::jmax (x, y) + 1); };
+        if (! isPrepType (e.type))
+        {
+            const auto s = liveSpan (e, sub, ca, cb, bpm);
+            if (! sub) { ca = s.a; cb = s.b; }
+            else { ca = juce::jmin (ca, s.a); cb = juce::jmax (cb, s.b); }
+            span (s.a, s.b);
+            continue;
+        }
+        const auto k = keyOf (e, bpm);
+        const auto lo = k.s - prepBefore (k), hi = k.s + prepAfter (k);
+        if (! sub) { ca = lo; cb = hi; }
+        span (lo, juce::jmax (hi, k.s + k.n + prepAfter (k)));   // prep penceresi + kaynak bitişi (endsHere) + NRT penceresi
+        span (k.s, k.s + k.n);
+    }
+    for (int i = 0; i < (int) L.gIdx.size(); ++i) L.byLo.push_back (i);
+    std::sort (L.byLo.begin(), L.byLo.end(), [&L] (int x, int y) { return L.gIdx[(size_t) x].lo < L.gIdx[(size_t) y].lo; });
+    juce::int64 m = std::numeric_limits<juce::int64>::min();
+    for (int gi : L.byLo) { m = juce::jmax (m, L.gIdx[(size_t) gi].hi); L.maxHi.push_back (m); }
+    L.idxOk = true;
+}
+
+void MadenciProcessor::queryFx (Lane& L, juce::int64 qs, juce::int64 qe)
+{
+    L.cand.clear();
+    int lo = 0, hi = (int) L.byLo.size();   // lo < qe olan ilk grup sayısı
+    while (lo < hi) { const int mid = (lo + hi) / 2; if (L.gIdx[(size_t) L.byLo[(size_t) mid]].lo < qe) lo = mid + 1; else hi = mid; }
+    for (int i = lo - 1; i >= 0 && L.maxHi[(size_t) i] > qs; --i)
+        if (L.gIdx[(size_t) L.byLo[(size_t) i]].hi > qs) L.cand.push_back (L.byLo[(size_t) i]);
+    std::sort (L.cand.begin(), L.cand.end());   // işlem sırası liste sırası kalsın
+}
+
 void MadenciProcessor::work (juce::Thread& t)
 {
     while (! t.threadShouldExit())
     {
         {
             const juce::ScopedLock l (workLock);
+            for (auto& L : lanes) { const juce::SpinLock::ScopedLockType fl (L->fxLock); L->fxRetired.clear(); }   // audio thread'in bıraktığı eski listeler burada düşer
             for (auto& L : lanes) if (L->active) refreshPreps (*L);
             const auto now = juce::Time::getMillisecondCounter();
             if (now - lastPlayMs.load() < 500)   // çalarken önümüzdeki parçaları önceden ayır: audio thread'de new olmasın
@@ -458,7 +529,16 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         }
         if (! L.active) continue;
         L.state->blockMs = nowMs;
-        L.state->tryGetFlat (L.fx);
+        {
+            // Yeni liste geldiyse eskisi (ve indeks referansı) free edilmek yerine worker'a bırakılır; kilit / yer yoksa bu blokta eskisiyle devam
+            const juce::SpinLock::ScopedTryLockType fl (L.fxLock);
+            std::shared_ptr<const std::vector<Effect>> nf;
+            if (fl.isLocked() && L.fxRetired.size() + 2 <= L.fxRetired.capacity() && L.state->tryGetFlat (nf) && nf != L.fx)
+            {
+                L.fxRetired.push_back (std::move (L.fx)); L.fxRetired.push_back (std::move (L.idxFx));
+                L.fx = std::move (nf);
+            }
+        }
         { const juce::SpinLock::ScopedTryLockType l (L.swLock); if (l.isLocked()) L.swCur = L.swPub; }
     }
 
@@ -506,16 +586,23 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             auto& L = *Lp;
             if (! L.active) continue;
-            for (const auto& e : *L.fx)
+            auto scan = [&] (size_t from, size_t to)
             {
-                if (e.muted || ! isPrepType (e.type)) continue;
-                const auto k = keyOf (e, bpm);
-                if (k.n <= 0) continue;
-                if (k.s - prepBefore (k) >= pos + n + srI || k.s + (k.type == Stutter ? k.n : 0) + prepAfter (k) <= pos) continue;   // yaklaşan (1 sn içinde) ya da çalan efektler
-                bool ok = false;
-                for (const auto& pp : *L.swCur) if (pp->id == e.id && pp->key == k) ok = true;
-                if (! ok && L.state->captured (k.s, k.n)) miss = true;
-            }
+                for (size_t j = from; j < to; ++j)
+                {
+                    const auto& e = (*L.fx)[j];
+                    if (e.muted || ! isPrepType (e.type)) continue;
+                    const auto k = keyOf (e, bpm);
+                    if (k.n <= 0) continue;
+                    if (k.s - prepBefore (k) >= pos + n + srI || k.s + (k.type == Stutter ? k.n : 0) + prepAfter (k) <= pos) continue;   // yaklaşan (1 sn içinde) ya da çalan efektler
+                    bool ok = false;
+                    for (const auto& pp : *L.swCur) if (pp->id == e.id && pp->key == k) ok = true;
+                    if (! ok && L.state->captured (k.s, k.n)) miss = true;
+                }
+            };
+            ensureFxIndex (L, bpm);
+            if (L.idxOk) { queryFx (L, pos, pos + n + srI); for (int gi : L.cand) scan (L.gIdx[(size_t) gi].first, L.gIdx[(size_t) gi].last); }
+            else scan (0, L.fx->size());
         }
         if (miss)
         {
@@ -556,7 +643,11 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             cgi = -1;
             if (has && L.grp.size() < L.grp.capacity()) { L.grp.emplace_back(); L.grp.back().wr = ring; cgi = (int) L.grp.size() - 1; }
         };
-        for (size_t fi = 0; fi < fxv.size(); ++fi)
+        // Yalnızca bu bloğun aralığına değen gruplar (ana efekt + alt efektleri) taranır, hepsi değil. Grup durumu (cid / cgi / ca / cb) grup içinde kalır.
+        auto scanRange = [&] (size_t from, size_t to)
+        {
+        cid = 0; cgi = -1;
+        for (size_t fi = from; fi < to; ++fi)
         {
             const auto& e = fxv[fi];
             const bool sub = e.parent != 0;
@@ -565,16 +656,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             {
                 if (e.muted || L.live.size() >= L.live.capacity()) continue;
                 if (sub && (e.parent != cid || cgi < 0)) continue;
-                auto b = sub ? cb : (juce::int64) std::llround ((e.start + e.length) * sr);
-                auto a = sub ? ca : (juce::int64) std::llround (e.start * sr);
-                if (e.type == TapeStop) a = juce::jmin (b - (juce::int64) (0.02 * sr), sub ? ca + (juce::int64) std::llround (autoKnob (e, 0, 0.0) * 0.001 * sr) : (juce::int64) std::llround ((e.start + autoKnob (e, 0, 0.0) * 0.001) * sr));   // yavaşlama bölgenin başından p[0] ms sonra başlar (eğrinin başlangıç değeri)
-                juce::int64 dd = 0, sa = 0, sn = 0; int rr = 0;
-                if (e.type == Delay)   // aktif aralık: ilk yankının başından son yankının bitişine
-                {
-                    dd = juce::jmax<juce::int64> (1, (juce::int64) std::llround (stutterSlice (e.div, bpm) * sr));
-                    rr = delayReps (e, bpm); sa = a; sn = b - a;
-                    a += dd; b += dd * rr;
-                }
+                const auto sp = liveSpan (e, sub, ca, cb, bpm);   // aktif aralık (indeksle ortak)
+                const auto a = sp.a, b = sp.b, dd = sp.dd, sa = sp.sa, sn = sp.sn; const int rr = sp.rr;
                 if (! sub) { openGroup (fi); ca = a; cb = b; }
                 else { ca = juce::jmin (ca, a); cb = juce::jmax (cb, b); }
                 if (b > opos && a < opos + n)
@@ -618,8 +701,21 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 }
             if (! have && ! e.muted && st.captured (k.s, k.n)) needRender = true;   // kaynak önbellekte, hazırlık eksik / eski: worker beklemesin
         }
+        };
+        const auto qs = juce::jmin (opos, pos), qe = juce::jmax (opos, pos) + n;   // pencere / bitiş (endsHere, ham konum) kontrollerinin ikisini de kapsar
+        ensureFxIndex (L, bpm);
+        if (L.idxOk) { queryFx (L, qs, qe); for (int gi : L.cand) scanRange (L.gIdx[(size_t) gi].first, L.gIdx[(size_t) gi].last); }
+        else scanRange (0, fxv.size());
 
         juce::int64 bk = 0, bkNext = 0;   // bucket ve bir sonrakinin ilk örneği: tin >= bkNext olunca yeniden hesapla
+        // Smart Idle / DSP fast-path: bu blokta çalan hazırlık, canlı efekt (kuyruklar liveSpan aralığında zaten dahil) ve kalibrasyon yoksa
+        // per-sample efekt işleme atlanır. Waveform yakalama, giriş ring'i ve gecikmeli kuru ses aynen çalışır.
+        const bool fxIdle = L.plays.empty() && L.live.empty() && ! (li == 0 && calib);
+        if (fxIdle)   // efekt durumları döngüdeki "etkin değil" sıfırlamasıyla aynı şekilde bir kez sıfırlanır
+        {
+            L.thickId = -1; L.darkOn = false; L.phoneOn = false; L.sthickId = -1; L.sdarkOn = false; L.sphoneOn = false;
+            for (auto& X : L.xfx) for (bool& on : X.on) on = false;
+        }
         const float* i0 = li == 0 ? o0 : buffer.getReadPointer (L.firstCh);
         const float* i1 = li == 0 ? (o1 != nullptr ? o1 : o0) : (L.nCh > 1 ? buffer.getReadPointer (L.firstCh + 1) : i0);
 
@@ -668,6 +764,11 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 if (tin >= 0 && tin >= runStart) for (int c = 0; c < 2; ++c) in[c] = L.ring[c][(size_t) (tin & L.ringMask)];
             }
             if (li == 0) { o0[i] = in[0]; if (o1 != nullptr) o1[i] = in[1]; }   // kuru ses gecikmeli geçer
+            if (fxIdle)
+            {
+                if (L.sring[0].size() > 0 && tin >= 0) for (int c = 0; c < 2; ++c) L.sring[c][(size_t) (tin & L.ringMask)] = 0.f;   // efekt yok: alt ring'e sessizlik
+                continue;
+            }
 
             float add[2] = { 0.f, 0.f }, gs[2] = { 0.f, 0.f };   // gs: alt Delay / Tape Stop'un okuyacağı, ana efektlerin ürettiği ses
             for (auto& g : L.grp) g.g[0] = g.g[1] = 0.f;
