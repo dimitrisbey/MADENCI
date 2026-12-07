@@ -757,6 +757,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             L.thickId = -1; L.darkOn = false; L.phoneOn = false; L.sthickId = -1; L.sdarkOn = false; L.sphoneOn = false;
             for (auto& X : L.xfx) for (bool& on : X.on) on = false;
         }
+        const juce::int64 seekGrace = runStart == 0 ? 0 : juce::jmax<juce::int64> (srI / 20, 2 * (juce::int64) n);   // 0'dan başlayan oynatmada bekleme yok
         const float* i0 = li == 0 ? o0 : buffer.getReadPointer (L.firstCh);
         const float* i1 = li == 0 ? (o1 != nullptr ? o1 : o0) : (L.nCh > 1 ? buffer.getReadPointer (L.firstCh + 1) : i0);
 
@@ -767,6 +768,8 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
             if (rin >= 0)
             {
+                if (rin - runStart >= seekGrace)   // seek sonrası ilk bloklar host'tan eski konumun sesi gelebilir: yeni konuma waveform yazılmaz
+                {
                 // waveform: dilim = 1/200 sn, tam bölme (örnek hızından bağımsız, zamanla kayma yok). Sessiz dilimler kaydedilmez.
                 if (rin >= bkNext) { bk = rin * TrackState::kPerSec / srI; bkNext = ((bk + 1) * srI + TrackState::kPerSec - 1) / TrackState::kPerSec; }
                 const auto b = bk;
@@ -791,6 +794,7 @@ void MadenciProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     }
                     L.curPeak = juce::jmax (L.curPeak, std::abs (raw[0]), std::abs (raw[1]));
                     if (L.curPeak > kSilence && st.peaks[(size_t) b].load (std::memory_order_relaxed) != L.curPeak) st.peaks[(size_t) b].store (L.curPeak, std::memory_order_relaxed);   // yalnızca duyulan dilim yazılır
+                }
                 }
                 st.putAudio (rin, 0.5f * (raw[0] + raw[1]));   // diske yazılacak waveform önbelleği
                 if ((rin & 255) == 255 && rin - runStart >= 255) st.markPage (rin);   // sayfa baştan sona bu oynatmada yazıldı

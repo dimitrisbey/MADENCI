@@ -43,8 +43,8 @@ struct Pop : juce::Component, private juce::Timer
     bool hitTest (int, int) override { return ! closing; }
     void resized() override { if (isVisible()) layout(); }
 
-    void mouseMove (const juce::MouseEvent& e) override { const int i = itemAt (e.position); if (i != hover) { hover = i; repaint(); } }
-    void mouseExit (const juce::MouseEvent&) override { hover = -1; repaint(); }
+    void mouseMove (const juce::MouseEvent& e) override { const int i = itemAt (e.position); if (i != hover) { hover = i; repaintPop(); } }
+    void mouseExit (const juce::MouseEvent&) override { hover = -1; repaintPop(); }
     void mouseDown (const juce::MouseEvent& e) override
     {
         const int i = itemAt (e.position);
@@ -72,7 +72,8 @@ struct Pop : juce::Component, private juce::Timer
         g.addTransform (juce::AffineTransform::scale (s, s, origin.x, origin.y));
         const float a = juce::jlimit (0.f, 1.f, s * 1.4f);
         juce::Path cp; cp.addRoundedRectangle (cardR, 24.f);
-        juce::DropShadow (juce::Colours::black.withAlpha (0.55f * a), 26, { 0, 10 }).drawForPath (g, cp);
+        g.setOpacity (a);   // gölge önbellekten: her karede bulanıklaştırma / texture yüklemesi yok
+        g.drawImageAt (cardShadow, cardShadowO.x, cardShadowO.y);
         g.setColour (Pal::card.withAlpha (0.97f * a));
         g.fillPath (cp);
         g.setColour (juce::Colours::white.withAlpha (0.09f * a));
@@ -92,6 +93,31 @@ private:
     bool pair = false, closing = false;
     int hover = -1;
     double born = 0.0, closeAt = 0.0;
+    juce::Image cardShadow, circShadow;
+    juce::Point<int> cardShadowO;
+    int circShadowM = 0;
+
+    static juce::Image makeShadow (const juce::Path& p, float alpha, int radius, juce::Point<int> off, juce::Point<int>& origin)
+    {
+        const int m = radius + juce::jmax (std::abs (off.x), std::abs (off.y)) + 2;
+        const auto b = p.getBounds().getSmallestIntegerContainer().expanded (m);
+        juce::Image im (juce::Image::ARGB, b.getWidth(), b.getHeight(), true);
+        {
+            juce::Graphics ig (im);
+            juce::Path q (p); q.applyTransform (juce::AffineTransform::translation ((float) -b.getX(), (float) -b.getY()));
+            juce::DropShadow (juce::Colours::black.withAlpha (alpha), radius, off).drawForPath (ig, q);
+        }
+        origin = b.getPosition();
+        return im;
+    }
+
+    void repaintPop()   // yalnızca baloncuğun bölgesi (+ gölge / taşma payı): altındaki timeline'ın tamamı her karede yeniden çizilmesin
+    {
+        juce::Rectangle<float> r;
+        if (pair) { for (auto& q : rects) r = r.isEmpty() ? q : r.getUnion (q); } else r = cardR;
+        if (r.isEmpty()) { repaint(); return; }
+        repaint (r.expanded (juce::jmax (r.getWidth(), r.getHeight()) * 0.15f + 40.f).getSmallestIntegerContainer());
+    }
 
     static double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
     static float clamp01 (double v) { return (float) juce::jlimit (0.0, 1.0, v); }
@@ -113,6 +139,7 @@ private:
             const float x = juce::jlimit (6.f, juce::jmax (6.f, W - total - 6.f), anchor.x + 18.f);
             const float y = juce::jlimit (6.f, juce::jmax (6.f, H - d - 6.f), anchor.y - d * 0.5f);
             for (size_t i = 0; i < items.size(); ++i) rects[i] = { x + (float) i * (d + gap), y, d, d };
+            { juce::Point<int> o; juce::Path c; c.addEllipse (20.f, 20.f, d, d); circShadow = makeShadow (c, 0.4f, 9, { 0, 3 }, o); circShadowM = 20 - o.x; }
             return;
         }
         int nc = 0, np = 0;
@@ -127,6 +154,8 @@ private:
         const float y = juce::jlimit (6.f, juce::jmax (6.f, H - ch - 6.f), anchor.y - 12.f);
         cardR = { x, y, cwid, ch };
         origin = { x, juce::jlimit (y + 10.f, y + ch - 10.f, anchor.y) };
+        { juce::Path cp; cp.addRoundedRectangle (cardR, 24.f); cardShadow = makeShadow (cp, 0.55f, 26, { 0, 10 }, cardShadowO); }
+        { juce::Point<int> o; juce::Path c; c.addEllipse (20.f, 20.f, 50.f, 50.f); circShadow = makeShadow (c, 0.4f, 9, { 0, 3 }, o); circShadowM = 20 - o.x; }
         int ci = 0, pi = 0;
         for (size_t i = 0; i < items.size(); ++i)
         {
@@ -151,7 +180,8 @@ private:
         const float k = s * (hov ? 1.07f : 1.f);
         g.addTransform (juce::AffineTransform::scale (k, k, c.x, c.y));
         juce::Path circ; circ.addEllipse (rc);
-        juce::DropShadow (juce::Colours::black.withAlpha (0.4f * a), 9, { 0, 3 }).drawForPath (g, circ);
+        g.setOpacity (a);
+        g.drawImageAt (circShadow, juce::roundToInt (rc.getX()) - circShadowM, juce::roundToInt (rc.getY()) - circShadowM);
         g.setGradientFill (juce::ColourGradient (it.c1.brighter (hov ? 0.12f : 0.f).withAlpha (a), rc.getX(), rc.getY(),
                                                  it.c2.withAlpha (a), rc.getRight(), rc.getBottom(), false));
         g.fillPath (circ);
@@ -188,8 +218,8 @@ private:
 
     void timerCallback() override
     {
-        repaint();
-        if (closing && nowMs() - closeAt >= 130.0) { stopTimer(); closing = false; setVisible (false); }
+        repaintPop();
+        if (closing && nowMs() - closeAt >= 130.0) { stopTimer(); closing = false; setVisible (false); repaint(); }
         else if (! closing && nowMs() - born > 700.0) stopTimer();
     }
 };
@@ -1668,6 +1698,7 @@ private:
                 cg.setOrigin (-vis.getPosition());
                 cg.setColour (Pal::lane.withAlpha (0.55f));   // buz: keskin waveform silikleşir
                 cg.fillRect (area);
+                cg.setOpacity (1.f);   // bulanık waveform lane dolgusunun alpha'sıyla (0.55) basılmasın
                 for (int ti = ti0; ti <= ti1; ++ti)
                 {
                     auto& t = tileFor (tr, ti, lane.getHeight(), true);
@@ -1712,6 +1743,8 @@ private:
         const double sc = (double) curScale;
         const auto clip = g.getClipBounds().getIntersection (r);
         if (clip.isEmpty()) return;
+        juce::Graphics::ScopedSaveState ss (g);
+        g.setOpacity (1.f);   // drawImage mevcut dolgu opaklığını kullanır: önceki setColour (alpha 0.05) waveform'u soluklaştırıyordu
         const double off = headerW - viewStart * pps;
         const int ti0 = juce::jmax (0, (int) std::floor ((clip.getX() - off) / kTilePx)), ti1 = juce::jmin (maxTile(), (int) std::floor ((clip.getRight() - 1 - off) / kTilePx));
         for (int ti = ti0; ti <= ti1; ++ti)
